@@ -304,11 +304,10 @@ def run_screener():
                 "당일캔들": candle_label,
             }
 
-            # [조건 1] BB 하단 +2% 이내 + RSI 45 이하 + 당일 양봉 마감 (떨어지는 칼날 방지)
+            # [조건 1] BB 하단 +2% 이내 + RSI 45 이하 (폭락주 -5% 제외, 당일 양봉 필수 해제)
             hit_c1 = (
                 (last["Close"] <= last["BB_lower"] * C1_BB_TOLERANCE)
                 and (last["RSI"] <= C1_MAX_RSI)
-                and is_bullish
             )
 
             # [조건 2] RSI 38 이하 + 스토캐스틱 골든크로스 (반등 초입)
