@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>국내 주식스크리너 & 매매 일지 대시보드</title>
+  <title>K-Stock 2-트랙 스크리너 & 매매 일지 대시보드</title>
   <!-- Tailwind CSS CDN -->
   <script src="https://cdn.tailwindcss.com"></script>
   <!-- Chart.js CDN -->
@@ -69,14 +69,11 @@
             </svg>
           </div>
           <div>
-            <h1 class="text-sm font-bold tracking-tight text-white sm:text-base">국내주식 스크리너</h1>
+            <h1 class="text-sm font-bold tracking-tight text-white sm:text-base">K-Stock 2-트랙 스크리너</h1>
             <div class="mt-0.5 flex flex-wrap items-center gap-1.5">
-              <span id="dataStatusPill" class="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-300 ring-1 ring-amber-500/30">
-                샘플 데이터 모드
+              <span id="dataStatusPill" class="inline-flex items-center gap-1 rounded-full bg-slate-800 px-2 py-0.5 text-[10px] font-semibold text-slate-300 ring-1 ring-slate-700">
+                데이터 대기 중
               </span>
-              <button id="btnResetToSample" onclick="resetToSampleScreener()" class="hidden text-[10px] text-slate-400 underline hover:text-slate-200">
-                샘플로 복원
-              </button>
             </div>
           </div>
         </div>
@@ -125,7 +122,7 @@
     <div id="fallbackBanner" class="mb-5 hidden items-center justify-between gap-3 rounded-2xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
       <div class="flex items-center gap-2">
         <span class="text-base">ℹ️</span>
-        <span><strong class="font-bold text-amber-100">샘플 데이터 표시 중:</strong> 같은 경로의 <code class="rounded bg-amber-500/20 px-1 py-0.5 font-mono text-[11px]">./screener_results.json</code>을 불러올 수 없어 샘플 데이터를 보여줍니다. GitHub Pages에 배포하면 매일 자동 갱신된 실제 종목이 표시됩니다.</span>
+        <span><strong class="font-bold text-amber-100">데이터 대기 중:</strong> 같은 경로의 <code class="rounded bg-amber-500/20 px-1 py-0.5 font-mono text-[11px]">./screener_results.json</code>을 아직 불러오지 못했습니다. 상단 <strong>JSON 수동 불러오기</strong> 버튼을 누르거나 파일을 화면에 끌어다 놓으세요.</span>
       </div>
       <button onclick="document.getElementById('fallbackBanner').classList.add('hidden')" class="shrink-0 rounded-lg px-2 py-1 text-amber-300 hover:bg-amber-500/20">✕</button>
     </div>
@@ -876,7 +873,7 @@
     const TODAY_STR = new Date().toISOString().slice(0, 10);
 
     // =========================================================
-    // 1. 로컬 스토리지 키 & 기본 샘플 데이터
+    // 1. 로컬 스토리지 키 & 빈 초기 데이터 (예시 데이터 없음)
     // =========================================================
     const LS_KEYS = {
       screener: "kstock_screener_data_v2",
@@ -885,78 +882,15 @@
       closed: "kstock_closed_trades_v2"
     };
 
-    const SAMPLE_SCREENER_PAYLOAD = {
-      isSample: true,
-      date: TODAY_STR,
-      updated_at: `${TODAY_STR} 16:05 KST`,
-      total_scanned: 142,
-      success_count: 140,
-      error_count: 2,
-      stocks: [
-        {
-          "시장": "KOSPI", "티커": "005930", "종목명": "삼성전자", "종가": 56400, "등락률(%)": 1.26,
-          "거래대금(억)": 8420.5, "BB하단대비(%)": 0.85, "RSI": 31.4, "STOCH_K": 24.8, "STOCH_D": 21.2,
-          "통과조건": ["조건1", "조건2"], "골든크로스": true,
-          "수급요약": "최근 5거래일 합계: 외국인 +1,420,000주 (순매수 4/5일, 보유비중 51.4%), 기관 +680,000주 (순매수 3/5일)",
-          "수급상세": { foreign_5d: [-120000, 210000, 340000, 450000, 540000], organ_5d: [-80000, 90000, 150000, 220000, 300000], foreign_sum: 1420000, organ_sum: 680000, foreign_ratio: "51.4%" },
-          "AI분석": "1. 판단 등급: 강력관심\n2. 핵심 근거: 볼린저밴드 하단 지지(+0.85%)와 RSI 과매도 구간에서 스토캐스틱 골든크로스가 동시에 발생했습니다. 최근 5거래일 외인·기관 쌍끌이 순매수가 강하게 유입되어 단기 반등 신뢰도가 높습니다.\n3. 리스크 요인: 직전 저항선(60,000원) 부근 차익 실현 매물 출회 가능성 확인 필요."
-        },
-        {
-          "시장": "KOSPI", "티커": "000660", "종목명": "SK하이닉스", "종가": 174500, "등락률(%)": 0.58,
-          "거래대금(억)": 6130.2, "BB하단대비(%)": 1.42, "RSI": 38.2, "STOCH_K": 31.5, "STOCH_D": 29.8,
-          "통과조건": ["조건1"], "골든크로스": false,
-          "수급요약": "최근 5거래일 합계: 외국인 +215,000주 (순매수 3/5일, 보유비중 54.8%), 기관 -42,000주 (순매수 2/5일)",
-          "수급상세": { foreign_5d: [-45000, 30000, 65000, 80000, 85000], organ_5d: [-30000, -25000, 10000, -12000, 15000], foreign_sum: 215000, organ_sum: -42000, foreign_ratio: "54.8%" },
-          "AI분석": "1. 판단 등급: 분할매수 고려\n2. 핵심 근거: 볼린저밴드 하단 부근에서 외국인 순매수가 4거래일 연속 유입되고 있습니다. 다만 기관 수급이 혼조세이므로 2~3회 분할 진입이 유리합니다.\n3. 리스크 요인: 미국 반도체 지수 변동성에 따른 시초가 갭 변동 주의."
-        },
-        {
-          "시장": "KOSDAQ", "티커": "196170", "종목명": "알테오젠", "종가": 312000, "등락률(%)": 2.13,
-          "거래대금(억)": 2980.0, "BB하단대비(%)": 3.85, "RSI": 33.7, "STOCH_K": 27.4, "STOCH_D": 25.1,
-          "통과조건": ["조건2"], "골든크로스": true,
-          "수급요약": "최근 5거래일 합계: 외국인 +58,400주 (순매수 4/5일, 보유비중 15.2%), 기관 +31,200주 (순매수 4/5일)",
-          "수급상세": { foreign_5d: [-5200, 11000, 14200, 18400, 20000], organ_5d: [-3100, 6200, 8100, 9500, 10500], foreign_sum: 58400, organ_sum: 31200, foreign_ratio: "15.2%" },
-          "AI분석": "1. 판단 등급: 강력관심\n2. 핵심 근거: RSI 33.7 과매도 구간에서 스토캐스틱 골든크로스가 출현했고 외인·기관 동반 매수세가 뚜렷합니다. 거래대금도 충분해 단기 추세 전환 가능성이 높습니다.\n3. 리스크 요인: 코스닥 바이오 섹터 특성상 장중 변동폭이 크므로 손절선 엄수 필요."
-        },
-        {
-          "시장": "KOSPI", "티커": "035420", "종목명": "NAVER", "종가": 191500, "등락률(%)": -1.03,
-          "거래대금(억)": 1420.8, "BB하단대비(%)": 0.45, "RSI": 34.8, "STOCH_K": 18.2, "STOCH_D": 22.4,
-          "통과조건": ["조건1"], "골든크로스": false,
-          "수급요약": "최근 5거래일 합계: 외국인 -184,000주 (순매수 1/5일, 보유비중 46.1%), 기관 -95,000주 (순매수 1/5일)",
-          "수급상세": { foreign_5d: [-42000, -51000, 12000, -48000, -55000], organ_5d: [-21000, -30000, -15000, 5000, -34000], foreign_sum: -184000, organ_sum: -95000, foreign_ratio: "46.1%" },
-          "AI분석": "1. 판단 등급: 관망\n2. 핵심 근거: 볼린저밴드 하단에 밀착했으나 외인·기관 동반 순매도가 지속되고 있습니다. 스토캐스틱 반전 신호가 확인될 때까지 성급한 진입은 보류하는 것이 안전합니다.\n3. 리스크 요인: 하단 밴드워크(추가 하락) 가능성 높음."
-        }
-      ]
+    const EMPTY_SCREENER_PAYLOAD = {
+      isLoaded: false,
+      date: "",
+      updated_at: "",
+      total_scanned: 0,
+      success_count: 0,
+      error_count: 0,
+      stocks: []
     };
-
-    const DEFAULT_WATCHLIST = [
-      {
-        id: "wl-sample-1", ticker: "005930", name: "삼성전자", market: "KOSPI",
-        currentPrice: 56400, changePct: 1.26, aiGrade: "강력관심", conds: ["조건1", "조건2"],
-        addedDate: TODAY_STR, tomorrowBuy: true, maxEntry: 57500, targetPrice: 60500, stopPrice: 54200,
-        memo: "시초가 +2% 이내면 1차 분할 진입"
-      }
-    ];
-
-    const DEFAULT_HOLDINGS = [
-      {
-        id: "h-sample-1", ticker: "196170", name: "알테오젠", buyDate: TODAY_STR,
-        buyPrice: 305000, currentPrice: 312000, qty: 5, condTag: "조건2", aiTag: "강력관심",
-        targetPrice: 330000, stopPrice: 292000, memo: "시초가 매수 체결"
-      }
-    ];
-
-    const DEFAULT_CLOSED_TRADES = [
-      {
-        id: "c-sample-1", ticker: "005380", name: "현대차", buyDate: "2026-12-10", sellDate: "2026-12-16",
-        buyPrice: 212000, sellPrice: 224500, qty: 10, condTag: "조건1", aiTag: "강력관심",
-        sellReason: "목표가 익절", memo: "BB 하단 반등 성공"
-      },
-      {
-        id: "c-sample-2", ticker: "035720", name: "카카오", buyDate: "2026-12-12", sellDate: "2026-12-18",
-        buyPrice: 42500, sellPrice: 41200, qty: 30, condTag: "조건1", aiTag: "분할매수 고려",
-        sellReason: "손절", memo: "수급 이탈로 손절선 준수"
-      }
-    ];
 
     // =========================================================
     // 2. 전역 상태 변수 & 로드/저장
@@ -981,28 +915,36 @@
     function loadState() {
       try {
         const s = localStorage.getItem(LS_KEYS.screener);
-        screenerData = s ? JSON.parse(s) : JSON.parse(JSON.stringify(SAMPLE_SCREENER_PAYLOAD));
+        const parsed = s ? JSON.parse(s) : null;
+        // 기존에 저장된 샘플 데이터라면 비우고 실제 데이터만 유지
+        screenerData = (parsed && !parsed.isSample && Array.isArray(parsed.stocks))
+          ? parsed
+          : JSON.parse(JSON.stringify(EMPTY_SCREENER_PAYLOAD));
       } catch {
-        screenerData = JSON.parse(JSON.stringify(SAMPLE_SCREENER_PAYLOAD));
+        screenerData = JSON.parse(JSON.stringify(EMPTY_SCREENER_PAYLOAD));
       }
       try {
         const w = localStorage.getItem(LS_KEYS.wl);
-        watchlist = w ? JSON.parse(w) : JSON.parse(JSON.stringify(DEFAULT_WATCHLIST));
+        const parsed = w ? JSON.parse(w) : [];
+        watchlist = Array.isArray(parsed) ? parsed.filter(item => !String(item.id || "").startsWith("wl-sample-")) : [];
       } catch {
-        watchlist = JSON.parse(JSON.stringify(DEFAULT_WATCHLIST));
+        watchlist = [];
       }
       try {
         const h = localStorage.getItem(LS_KEYS.holdings);
-        holdings = h ? JSON.parse(h) : JSON.parse(JSON.stringify(DEFAULT_HOLDINGS));
+        const parsed = h ? JSON.parse(h) : [];
+        holdings = Array.isArray(parsed) ? parsed.filter(item => !String(item.id || "").startsWith("h-sample-")) : [];
       } catch {
-        holdings = JSON.parse(JSON.stringify(DEFAULT_HOLDINGS));
+        holdings = [];
       }
       try {
         const c = localStorage.getItem(LS_KEYS.closed);
-        closedTrades = c ? JSON.parse(c) : JSON.parse(JSON.stringify(DEFAULT_CLOSED_TRADES));
+        const parsed = c ? JSON.parse(c) : [];
+        closedTrades = Array.isArray(parsed) ? parsed.filter(item => !String(item.id || "").startsWith("c-sample-")) : [];
       } catch {
-        closedTrades = JSON.parse(JSON.stringify(DEFAULT_CLOSED_TRADES));
+        closedTrades = [];
       }
+      saveState();
     }
 
     // =========================================================
@@ -1022,6 +964,7 @@
         return;
       }
       screenerData = {
+        isLoaded: true,
         isSample: false,
         date: jsonObj.date || TODAY_STR,
         updated_at: jsonObj.updated_at || "",
@@ -1061,13 +1004,13 @@
         const data = await resp.json();
         applyScreenerJson(data, !isManual);
       } catch (err) {
-        // 로컬 미리보기 등 fetch 불가 환경에서는 안내 배너 표시 후 샘플/저장 데이터 유지
+        // 로컬 미리보기 등 fetch 불가 환경에서는 안내 배너 표시
         const banner = document.getElementById("fallbackBanner");
-        if (banner && screenerData?.isSample) {
+        if (banner && (!screenerData?.stocks || screenerData.stocks.length === 0)) {
           banner.classList.remove("hidden");
           banner.classList.add("flex");
         }
-        if (isManual) showToast("최신 JSON 파일을 찾을 수 없어 현재 데이터를 유지합니다.");
+        if (isManual) showToast("최신 JSON 파일을 찾을 수 없습니다.");
       } finally {
         if (btn) btn.disabled = false;
       }
@@ -1142,13 +1085,6 @@
       showToast("📥 매매 일지가 성공적으로 복원되었습니다.");
     }
 
-    function resetToSampleScreener() {
-      screenerData = JSON.parse(JSON.stringify(SAMPLE_SCREENER_PAYLOAD));
-      saveState();
-      renderAll();
-      showToast("샘플 데이터 모드로 전환되었습니다.");
-    }
-
     // 전역 드래그 앤 드롭 이벤트
     let dragCounter = 0;
     window.addEventListener("dragenter", (e) => {
@@ -1206,16 +1142,13 @@
 
     function updateHeaderStatus() {
       const pill = document.getElementById("dataStatusPill");
-      const resetBtn = document.getElementById("btnResetToSample");
-      if (screenerData && !screenerData.isSample) {
+      if (screenerData && screenerData.date) {
         const timeText = screenerData.updated_at ? screenerData.updated_at : screenerData.date;
         pill.textContent = `실제 데이터: ${timeText} (스캔 ${screenerData.total_scanned} / 성공 ${screenerData.success_count} / 에러 ${screenerData.error_count})`;
         pill.className = "inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-300 ring-1 ring-emerald-500/30";
-        resetBtn.classList.remove("hidden");
       } else {
-        pill.textContent = "샘플 데이터 모드";
-        pill.className = "inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2.5 py-0.5 text-[10px] font-semibold text-amber-300 ring-1 ring-amber-500/30";
-        resetBtn.classList.add("hidden");
+        pill.textContent = "데이터 대기 중";
+        pill.className = "inline-flex items-center gap-1 rounded-full bg-slate-800 px-2.5 py-0.5 text-[10px] font-semibold text-slate-300 ring-1 ring-slate-700";
       }
       document.getElementById("navBadgeScreener").textContent = screenerData?.stocks?.length || 0;
       document.getElementById("navBadgeWatchlist").textContent = watchlist.length;
