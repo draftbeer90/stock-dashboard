@@ -14,16 +14,18 @@ GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 AI_MODEL = "gemini-3.5-flash-lite"
 
 # ---------------------------------------------------------
-# 1. 공통 및 2가지 필터 설정값
+# 1. 공통 및 2-트랙 필터 설정값 (100억 기준 개선판)
 # ---------------------------------------------------------
-MIN_TRADING_VALUE = 30_000_000_000  # 최소 당일 거래대금 (300억 원)
-LOOKBACK_DAYS = 150                 # 차트 계산용 과거 조회 일수
+MIN_TRADING_VALUE = 10_000_000_000  # 최소 당일 거래대금 (100억 원으로 완화)
+LOOKBACK_DAYS = 150                 # 차트 계산용 과거 조회 일수 (60일선·RSI 안정화)
+MIN_DAILY_CHANGE = -5.0             # 당일 -5% 초과 폭락주('떨어지는 칼날') 공통 제외
 
-# [조건 1] 볼린저밴드만 확인
+# [조건 1] 볼린저밴드 하단 지지 + 떨어지는 칼날 방지
 C1_BB_TOLERANCE = 1.02              # 볼린저밴드 하단 +2% 이내
+C1_MAX_RSI = 45                     # RSI 45 이하 (과매도~단기 눌림 구간)
 
-# [조건 2] RSI + 스토캐스틱만 확인
-C2_MAX_RSI = 35                     # RSI 35 이하 (골든크로스 동시 충족)
+# [조건 2] RSI 과매도 + 스토캐스틱 골든크로스 (반등 초입 포착)
+C2_MAX_RSI = 38                     # RSI 38 이하 (소폭 완화) + 스토캐스틱 골든크로스
 
 # 제외할 종목명 키워드 및 국내 주요 ETF 브랜드 패턴
 EXCLUDE_NAME_PATTERNS = [
@@ -34,15 +36,21 @@ EXCLUDE_NAME_PATTERNS = [
 EXCLUDE_REGEX = re.compile("|".join(EXCLUDE_NAME_PATTERNS), re.IGNORECASE)
 
 
+# ---------------------------------------------------------
+# 2. 데이터 수집 및 지표 계산 함수
+# ---------------------------------------------------------
 def is_excluded_stock(ticker: str, name: str) -> bool:
+    """티커 끝자리(우선주 제외) 및 종목명 패턴으로 제외 대상 판별"""
     if not ticker or not name or not isinstance(name, str):
         return True
+    # 국내 보통주는 6자리 티커 끝자리가 '0'
     if not str(ticker).endswith("0"):
         return True
     return bool(EXCLUDE_REGEX.search(name))
 
 
 def fetch_naver_listing(market: str) -> pd.DataFrame:
+    """KRX를 거치지 않고 네이버 금융 모바일 API에서 전 종목 목록·거래대금을 가져옵니다."""
     rows = []
     headers = {"User-Agent": "Mozilla/5.0"}
     page = 1
@@ -92,9 +100,16 @@ def fetch_naver_listing(market: str) -> pd.DataFrame:
 
 
 def fetch_investor_supply(ticker: str, days: int = 5) -> tuple[str, dict]:
+    """네이버 금융 모바일 API에서 최근 N거래일 외인·기관 순매수 요약과 원본 데이터를 가져옵니다."""
     url = f"https://m.stock.naver.com/api/stock/{ticker}/trend"
     headers = {"User-Agent": "Mozilla/5.0"}
-    empty_detail = {"foreign_5d": [], "organ_5d": [], "foreign_sum": 0, "organ_sum": 0, "foreign_ratio": "N/A"}
+    empty_detail = {
+        "foreign_5d": [],
+        "organ_5d": [],
+        "foreign_sum": 0,
+        "organ_sum": 0,
+        "foreign_ratio": "N/A",
+    }
 
     try:
         resp = requests.get(url, headers=headers, timeout=10)
@@ -124,7 +139,7 @@ def fetch_investor_supply(ticker: str, days: int = 5) -> tuple[str, dict]:
             f"기관 {org_sum:+,}주 (순매수 {org_days}/{len(recent)}일)"
         )
         detail = {
-            "foreign_5d": list(reversed(frgn_vals)),
+            "foreign_5d": list(reversed(frgn_vals)),  # 과거 -> 최신 순 (차트용)
             "organ_5d": list(reversed(org_vals)),
             "foreign_sum": frgn_sum,
             "organ_sum": org_sum,
@@ -136,21 +151,28 @@ def fetch_investor_supply(ticker: str, days: int = 5) -> tuple[str, dict]:
 
 
 def calc_indicators(df: pd.DataFrame) -> pd.DataFrame:
+    """볼린저밴드(20, 2 - HTS 기준 ddof=0), RSI(14), 스토캐스틱 슬로우(12, 5, 5), 60일 이평선 계산"""
     close = df["Close"].astype(float)
     high = df["High"].astype(float)
     low = df["Low"].astype(float)
 
+    # 1. 볼린저밴드 (20, 2) - HTS/트레이딩뷰 표준(모표준편차 ddof=0)
     ma20 = close.rolling(20).mean()
     std20 = close.rolling(20).std(ddof=0)
     df["BB_upper"] = ma20 + (std20 * 2)
     df["BB_lower"] = ma20 - (std20 * 2)
 
+    # 2. 중기 추세 참고용 60일 이동평균선
+    df["MA60"] = close.rolling(60).mean()
+
+    # 3. RSI (14) - Wilder 방식
     delta = close.diff()
     gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
     loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
     rs = gain / loss.replace(0, float("nan"))
     df["RSI"] = 100 - (100 / (1 + rs))
 
+    # 4. 스토캐스틱 슬로우 (12, 5, 5)
     low_n = low.rolling(12).min()
     high_n = high.rolling(12).max()
     denom = (high_n - low_n).replace(0, float("nan"))
@@ -162,28 +184,31 @@ def calc_indicators(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def analyze_with_ai(client, row_data: dict, supply_summary: str) -> str:
+    """Gemini AI로 기술적 지표 + 60일선 추세 + 외인·기관 수급을 종합해 다음 날 시초가 관점으로 평가합니다."""
     prompt = f"""
 너는 국내 주식 단기/스윙 매매 보조 분석가야.
-아래 종목의 기술적 지표와 외인·기관 수급을 바탕으로 현재 매수 타이밍을 객관적으로 평가해줘.
+아래 종목은 장 마감 후 기술적 지표 스크리너를 통과한 후보 종목이며, 다음 날 시초가 매수 여부를 결정하기 위해 평가해줘.
 
 [종목 정보 및 지표]
 - 종목명: {row_data['종목명']} ({row_data['티커']}) / 시장: {row_data['시장']}
-- 종가: {row_data['종가']:,}원 (등락률 {row_data['등락률(%)']}%)
+- 종가: {row_data['종가']:,}원 (등락률 {row_data['등락률(%)']}% / 당일캔들: {row_data['당일캔들']})
+- 거래대금: {row_data['거래대금(억)']}억 원
+- 중기 추세: {row_data['추세']}
 - 볼린저밴드 하단 대비: {row_data['BB하단대비(%)']}%
 - RSI(14): {row_data['RSI']}
-- 스토캐스틱 K: {row_data['STOCH_K']} / D: {row_data['STOCH_D']}
+- 스토캐스틱 K: {row_data['STOCH_K']} / D: {row_data['STOCH_D']} (골든크로스: {row_data['골든크로스']})
 
 [최근 외인·기관 수급]
 {supply_summary}
 
 판단 기준:
-- RSI 35 이하 또는 볼린저밴드 하단 근접 상태에서 외인·기관 쌍끌이 순매수면 긍정적으로 평가
-- 기술적 반등 구간이라도 외인·기관이 모두 매도 우위면 보수적으로 평가
+- 상승 눌림목(60일선 위) + 양봉/아래꼬리 지지 + 외인·기관 순매수 유입이면 긍정적으로 평가
+- 60일선 아래 역배열이거나 외인·기관이 모두 매도 우위면 보수적으로 평가
 
 아래 형식으로만 간결하게 답변해줘:
 1. 판단 등급: (강력관심 / 분할매수 고려 / 관망 중 택1)
-2. 핵심 근거: (지표와 수급의 일치/불일치 여부 2줄 요약)
-3. 리스크 요인: (주의할 점 1줄)
+2. 핵심 근거: (지표, 추세, 수급의 일치/불일치 여부 2줄 요약)
+3. 리스크 요인: (내일 시초가 대응 시 주의할 점 1줄)
 """
     try:
         response = client.models.generate_content(
@@ -195,6 +220,9 @@ def analyze_with_ai(client, row_data: dict, supply_summary: str) -> str:
         return f"AI 분석 오류: {e}"
 
 
+# ---------------------------------------------------------
+# 3. 메인 실행 함수
+# ---------------------------------------------------------
 def run_screener():
     kst = datetime.timezone(datetime.timedelta(hours=9))
     now_kst = datetime.datetime.now(kst)
@@ -216,7 +244,7 @@ def run_screener():
     ].reset_index(drop=True)
 
     total = len(candidates)
-    print(f"거래대금 300억 이상(필터 후): {total}개 종목 분석 시작")
+    print(f"거래대금 {MIN_TRADING_VALUE // 100_000_000}억 이상(제외 종목·ETF·우선주 필터 후): {total}개 종목 분석 시작")
 
     matched_map = {}
     success_count = 0
@@ -230,7 +258,8 @@ def run_screener():
 
         try:
             change_pct = float(row["ChagesRatio"])
-            if abs(change_pct) > 30.5:
+            # 정리매매(±30% 초과) 및 당일 폭락주(-5% 미만) 제외
+            if abs(change_pct) > 30.5 or change_pct < MIN_DAILY_CHANGE:
                 continue
 
             df = fdr.DataReader(ticker, start_date)
@@ -239,10 +268,27 @@ def run_screener():
 
             df = calc_indicators(df.copy())
             last, prev = df.iloc[-1], df.iloc[-2]
-            if pd.isna(last["BB_lower"]) or pd.isna(last["RSI"]) or pd.isna(last["STOCH_K"]) or pd.isna(prev["STOCH_D"]):
+            if (
+                pd.isna(last["BB_lower"])
+                or pd.isna(last["RSI"])
+                or pd.isna(last["STOCH_K"])
+                or pd.isna(prev["STOCH_D"])
+            ):
                 continue
 
             success_count += 1
+
+            # 당일 캔들(양봉/음봉) 및 60일선 추세 판별
+            is_bullish = bool(float(last["Close"]) >= float(last["Open"]))
+            candle_label = "양봉(지지)" if is_bullish else "음봉"
+
+            if not pd.isna(last["MA60"]):
+                trend_label = "상승눌림목(60일선 위)" if float(last["Close"]) >= float(last["MA60"]) else "역배열반등(60일선 아래)"
+            else:
+                trend_label = "추세미확인"
+
+            is_golden = bool((prev["STOCH_K"] < prev["STOCH_D"]) and (last["STOCH_K"] >= last["STOCH_D"]))
+
             row_data = {
                 "시장": market,
                 "티커": ticker,
@@ -254,10 +300,19 @@ def run_screener():
                 "RSI": round(float(last["RSI"]), 1),
                 "STOCH_K": round(float(last["STOCH_K"]), 1),
                 "STOCH_D": round(float(last["STOCH_D"]), 1),
+                "추세": trend_label,
+                "당일캔들": candle_label,
             }
 
-            hit_c1 = last["Close"] <= last["BB_lower"] * C1_BB_TOLERANCE
-            hit_c2 = (last["RSI"] <= C2_MAX_RSI) and (prev["STOCH_K"] < prev["STOCH_D"]) and (last["STOCH_K"] >= last["STOCH_D"])
+            # [조건 1] BB 하단 +2% 이내 + RSI 45 이하 + 당일 양봉 마감 (떨어지는 칼날 방지)
+            hit_c1 = (
+                (last["Close"] <= last["BB_lower"] * C1_BB_TOLERANCE)
+                and (last["RSI"] <= C1_MAX_RSI)
+                and is_bullish
+            )
+
+            # [조건 2] RSI 38 이하 + 스토캐스틱 골든크로스 (반등 초입)
+            hit_c2 = (last["RSI"] <= C2_MAX_RSI) and is_golden
 
             if hit_c1 or hit_c2:
                 conds = []
@@ -268,7 +323,7 @@ def run_screener():
                 matched_map[ticker] = {
                     **row_data,
                     "통과조건": conds,
-                    "골든크로스": bool((prev["STOCH_K"] < prev["STOCH_D"]) and (last["STOCH_K"] >= last["STOCH_D"])),
+                    "골든크로스": is_golden,
                 }
         except Exception as e:
             error_count += 1
