@@ -1,0 +1,6 @@
+pandas
+requests
+finance-datareader
+google-genai
+beautifulsoup4
+lxml
