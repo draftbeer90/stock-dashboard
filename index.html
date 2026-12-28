@@ -1,0 +1,2177 @@
+<!DOCTYPE html>
+<html lang="ko" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>K-Stock 2-트랙 스크리너 & 매매 일지 대시보드</title>
+  <!-- Tailwind CSS CDN -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- Chart.js CDN -->
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          colors: {
+            krUp: '#ef4444',   // 상승/수익 (빨강)
+            krDown: '#3b82f6', // 하락/손실 (파랑)
+          },
+          fontFamily: {
+            sans: ['Pretendard', 'Inter', '-apple-system', 'BlinkMacSystemFont', 'Segoe UI', 'Roboto', 'sans-serif'],
+            mono: ['JetBrains Mono', 'ui-monospace', 'SFMono-Regular', 'Menlo', 'monospace'],
+          }
+        }
+      }
+    };
+  </script>
+  <style>
+    @import url('https://cdn.jsdelivr.net/gh/orioncactus/pretendard/dist/web/static/pretendard.css');
+    body {
+      background-color: #020617; /* slate-950 */
+      color: #f1f5f9;
+      font-family: 'Pretendard', sans-serif;
+    }
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: #020617; }
+    ::-webkit-scrollbar-thumb { background: #334155; border-radius: 3px; }
+    ::-webkit-scrollbar-thumb:hover { background: #475569; }
+    input[type="range"] { accent-color: #6366f1; }
+    .panel-enter { transform: translateX(0%); }
+    .panel-exit { transform: translateX(100%); }
+    .num { font-variant-numeric: tabular-nums; }
+  </style>
+</head>
+<body class="min-h-screen antialiased selection:bg-indigo-500/30 selection:text-indigo-200">
+
+  <!-- 전역 드래그 앤 드롭 오버레이 -->
+  <div id="dropOverlay" class="pointer-events-none fixed inset-0 z-[100] hidden items-center justify-center bg-slate-950/85 backdrop-blur-sm">
+    <div class="flex flex-col items-center gap-3 rounded-3xl border-2 border-dashed border-indigo-400 bg-slate-900/90 px-12 py-10 text-center shadow-2xl">
+      <div class="flex h-16 w-16 items-center justify-center rounded-2xl bg-indigo-500/20 text-3xl">📂</div>
+      <p class="text-lg font-bold text-white">screener_results.json 파일을 여기에 놓으세요</p>
+      <p class="text-xs text-slate-400">파이썬 스크리너 실행 결과 또는 일지 백업 JSON 파일을 자동으로 인식합니다.</p>
+    </div>
+  </div>
+
+  <!-- 숨겨진 파일 입력창 -->
+  <input type="file" id="screenerFileInput" accept=".json" class="hidden" onchange="handleScreenerFileSelect(event)" />
+  <input type="file" id="journalRestoreInput" accept=".json" class="hidden" onchange="handleJournalRestore(event)" />
+
+  <!-- 최상단 고정 헤더 -->
+  <header class="sticky top-0 z-30 border-b border-slate-800 bg-slate-950/95 backdrop-blur-md">
+    <div class="mx-auto flex max-w-[1640px] flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
+      <!-- 로고 & 데이터 상태 배지 -->
+      <div class="flex flex-wrap items-center gap-3">
+        <div class="flex items-center gap-2.5">
+          <div class="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-indigo-500 to-cyan-500 shadow-lg shadow-indigo-500/20">
+            <svg class="h-5 w-5 text-white" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M3 13.125C3 12.504 3.504 12 4.125 12h2.25c.621 0 1.125.504 1.125 1.125v6.75C7.5 20.496 6.996 21 6.375 21h-2.25A1.125 1.125 0 013 19.875v-6.75zM9.75 8.625c0-.621.504-1.125 1.125-1.125h2.25c.621 0 1.125.504 1.125 1.125v11.25c0 .621-.504 1.125-1.125 1.125h-2.25a1.125 1.125 0 01-1.125-1.125V8.625zM16.5 4.125c0-.621.504-1.125 1.125-1.125h2.25C20.496 3 21 3.504 21 4.125v15.75c0 .621-.504 1.125-1.125 1.125h-2.25a1.125 1.125 0 01-1.125-1.125V4.125z" />
+            </svg>
+          </div>
+          <div>
+            <h1 class="text-sm font-bold tracking-tight text-white sm:text-base">K-Stock 2-트랙 스크리너</h1>
+            <div class="mt-0.5 flex flex-wrap items-center gap-1.5">
+              <span id="dataStatusPill" class="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-300 ring-1 ring-amber-500/30">
+                샘플 데이터 모드
+              </span>
+              <button id="btnResetToSample" onclick="resetToSampleScreener()" class="hidden text-[10px] text-slate-400 underline hover:text-slate-200">
+                샘플로 복원
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 4개 메인 페이지 네비게이션 -->
+      <nav class="flex flex-wrap items-center gap-1 rounded-xl border border-slate-800 bg-slate-900 p-1" aria-label="메인 네비게이션">
+        <button onclick="switchPage('screener')" id="nav-screener" class="nav-btn flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-bold text-white shadow-sm transition">
+          <span>🔍 종목 스크리너</span>
+          <span id="navBadgeScreener" class="num rounded-full bg-white/20 px-1.5 py-0.5 text-[10px]">0</span>
+        </button>
+        <button onclick="switchPage('watchlist')" id="nav-watchlist" class="nav-btn flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-slate-400 transition hover:bg-slate-800 hover:text-white">
+          <span>⭐ 관심 종목</span>
+          <span id="navBadgeWatchlist" class="num rounded-full bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-200">0</span>
+        </button>
+        <button onclick="switchPage('portfolio')" id="nav-portfolio" class="nav-btn flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-slate-400 transition hover:bg-slate-800 hover:text-white">
+          <span>💼 매매 / 수익률</span>
+          <span id="navBadgePortfolio" class="num rounded-full bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-200">0</span>
+        </button>
+        <button onclick="switchPage('historical')" id="nav-historical" class="nav-btn flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-slate-400 transition hover:bg-slate-800 hover:text-white">
+          <span>📈 My Historical Return</span>
+          <span id="navBadgeHistorical" class="num rounded-full bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-200">0</span>
+        </button>
+      </nav>
+
+      <!-- 우측 액션 바: 새로고침 & JSON 불러오기 & 일지 백업/복원 -->
+      <div class="flex flex-wrap items-center gap-2">
+        <button onclick="fetchLatestScreenerJson(true)" id="btnRefreshJson" class="inline-flex items-center gap-1.5 rounded-xl border border-indigo-500/40 bg-indigo-500/15 px-3 py-2 text-xs font-bold text-indigo-300 transition hover:bg-indigo-500/25 active:scale-[0.98]">
+          <span>🔄 새로고침</span>
+        </button>
+        <button onclick="document.getElementById('screenerFileInput').click()" class="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-bold text-white shadow-lg shadow-indigo-500/20 transition hover:bg-indigo-500 active:scale-[0.98]">
+          <span>📂 JSON 수동 불러오기</span>
+        </button>
+        <button onclick="exportJournalBackup()" title="관심종목·보유종목·과거매매 일지 백업" class="inline-flex items-center gap-1 rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-200 transition hover:border-slate-500 hover:bg-slate-800">
+          💾 일지 백업
+        </button>
+        <button onclick="document.getElementById('journalRestoreInput').click()" title="백업한 일지 JSON 파일 복원" class="inline-flex items-center gap-1 rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-200 transition hover:border-slate-500 hover:bg-slate-800">
+          📥 일지 복원
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="mx-auto max-w-[1640px] px-4 py-6 sm:px-6">
+    <!-- 자동 로드 실패(로컬 미리보기 등) 안내 배너 -->
+    <div id="fallbackBanner" class="mb-5 hidden items-center justify-between gap-3 rounded-2xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
+      <div class="flex items-center gap-2">
+        <span class="text-base">ℹ️</span>
+        <span><strong class="font-bold text-amber-100">샘플 데이터 표시 중:</strong> 같은 경로의 <code class="rounded bg-amber-500/20 px-1 py-0.5 font-mono text-[11px]">./screener_results.json</code>을 불러올 수 없어 샘플 데이터를 보여줍니다. GitHub Pages에 배포하면 매일 자동 갱신된 실제 종목이 표시됩니다.</span>
+      </div>
+      <button onclick="document.getElementById('fallbackBanner').classList.add('hidden')" class="shrink-0 rounded-lg px-2 py-1 text-amber-300 hover:bg-amber-500/20">✕</button>
+    </div>
+
+    <!-- ========================================================= -->
+    <!-- 페이지 1: 🔍 종목 스크리너                                 -->
+    <!-- ========================================================= -->
+    <div id="page-screener" class="page-section space-y-5">
+      <!-- 상단 KPI 카드 4개 -->
+      <section class="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <div class="rounded-2xl border border-slate-800 bg-slate-900 p-4">
+          <div class="flex items-center justify-between">
+            <span class="text-xs font-medium text-slate-400">필터 통과 종목</span>
+            <span class="rounded bg-indigo-500/15 px-1.5 py-0.5 text-[10px] font-bold text-indigo-300">FILTERED</span>
+          </div>
+          <div class="mt-2 flex items-baseline gap-1">
+            <span id="kpiFiltered" class="num font-mono text-2xl font-bold text-white">0</span>
+            <span class="text-xs text-slate-400">종목</span>
+          </div>
+        </div>
+
+        <div class="rounded-2xl border border-slate-800 bg-slate-900 p-4">
+          <div class="flex items-center justify-between">
+            <span class="text-xs font-medium text-slate-400">AI '강력관심'</span>
+            <span class="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-bold text-emerald-300">GEMINI AI</span>
+          </div>
+          <div class="mt-2 flex items-baseline gap-1">
+            <span id="kpiStrongAi" class="num font-mono text-2xl font-bold text-emerald-400">0</span>
+            <span class="text-xs text-slate-400">종목</span>
+          </div>
+        </div>
+
+        <div class="rounded-2xl border border-slate-800 bg-slate-900 p-4">
+          <div class="flex items-center justify-between">
+            <span class="text-xs font-medium text-slate-400">평균 RSI(14)</span>
+            <span class="rounded bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-bold text-violet-300">MOMENTUM</span>
+          </div>
+          <div class="mt-2 flex items-baseline gap-1">
+            <span id="kpiAvgRsi" class="num font-mono text-2xl font-bold text-violet-300">0.0</span>
+            <span class="text-xs text-slate-400">pt</span>
+          </div>
+        </div>
+
+        <div class="rounded-2xl border border-slate-800 bg-slate-900 p-4">
+          <div class="flex items-center justify-between">
+            <span class="text-xs font-medium text-slate-400">외인+기관 쌍끌이</span>
+            <span class="rounded bg-red-500/15 px-1.5 py-0.5 text-[10px] font-bold text-red-300">SUPPLY</span>
+          </div>
+          <div class="mt-2 flex items-baseline gap-1">
+            <span id="kpiDoubleBuy" class="num font-mono text-2xl font-bold text-red-400">0</span>
+            <span class="text-xs text-slate-400">종목</span>
+          </div>
+        </div>
+      </section>
+
+      <div class="grid grid-cols-1 gap-5 lg:grid-cols-12">
+        <!-- 좌측 필터 사이드바 -->
+        <aside class="lg:col-span-3">
+          <div class="sticky top-20 space-y-4 rounded-2xl border border-slate-800 bg-slate-900 p-5">
+            <div class="flex items-center justify-between">
+              <h2 class="text-sm font-bold text-white">스크리너 필터</h2>
+              <button onclick="resetScreenerFilters()" class="text-[11px] font-medium text-indigo-400 hover:text-indigo-300">초기화</button>
+            </div>
+
+            <div>
+              <label for="searchInput" class="mb-1.5 block text-xs font-medium text-slate-300">종목명 / 티커 검색</label>
+              <input id="searchInput" type="text" placeholder="예: 삼성전자, 005930" class="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none" />
+            </div>
+
+            <div>
+              <span class="mb-1.5 block text-xs font-medium text-slate-300">시장 구분</span>
+              <div class="grid grid-cols-3 gap-1 rounded-xl border border-slate-800 bg-slate-950 p-1">
+                <button data-market="ALL" class="market-btn rounded-lg bg-indigo-600 py-1.5 text-xs font-bold text-white">전체</button>
+                <button data-market="KOSPI" class="market-btn rounded-lg py-1.5 text-xs font-medium text-slate-400 hover:text-white">KOSPI</button>
+                <button data-market="KOSDAQ" class="market-btn rounded-lg py-1.5 text-xs font-medium text-slate-400 hover:text-white">KOSDAQ</button>
+              </div>
+            </div>
+
+            <div>
+              <span class="mb-1.5 block text-xs font-medium text-slate-300">AI 평가 등급</span>
+              <select id="aiGradeFilter" onchange="renderScreener()" class="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-200 focus:border-indigo-500 focus:outline-none">
+                <option value="ALL">전체 등급</option>
+                <option value="강력관심">강력관심</option>
+                <option value="분할매수 고려">분할매수 고려</option>
+                <option value="관망">관망</option>
+                <option value="미분석">미분석</option>
+              </select>
+            </div>
+
+            <div>
+              <div class="mb-1 flex items-center justify-between">
+                <label for="sliderValue" class="text-xs font-medium text-slate-300">최소 거래대금</label>
+                <span id="valValue" class="num rounded bg-slate-800 px-2 py-0.5 font-mono text-xs font-bold text-indigo-300">50억</span>
+              </div>
+              <input id="sliderValue" type="range" min="50" max="1000" step="50" value="50" class="w-full cursor-pointer" />
+              <div class="mt-0.5 flex justify-between text-[10px] text-slate-500"><span>50억</span><span>500억</span><span>1,000억</span></div>
+            </div>
+
+            <div>
+              <div class="mb-1 flex items-center justify-between">
+                <label for="sliderBb" class="text-xs font-medium text-slate-300">BB하단대비 최대 (%)</label>
+                <span id="valBb" class="num rounded bg-slate-800 px-2 py-0.5 font-mono text-xs font-bold text-cyan-300">+15%</span>
+              </div>
+              <input id="sliderBb" type="range" min="0" max="15" step="0.5" value="15" class="w-full cursor-pointer" />
+              <div class="mt-0.5 flex justify-between text-[10px] text-slate-500"><span>0%</span><span>+5%</span><span>+15%</span></div>
+            </div>
+
+            <div>
+              <div class="mb-1 flex items-center justify-between">
+                <label for="sliderRsi" class="text-xs font-medium text-slate-300">RSI(14) 최대값</label>
+                <span id="valRsi" class="num rounded bg-slate-800 px-2 py-0.5 font-mono text-xs font-bold text-violet-300">100</span>
+              </div>
+              <input id="sliderRsi" type="range" min="20" max="100" step="5" value="100" class="w-full cursor-pointer" />
+              <div class="mt-0.5 flex justify-between text-[10px] text-slate-500"><span>20</span><span>35</span><span>100(전체)</span></div>
+            </div>
+
+            <label class="flex cursor-pointer items-center justify-between rounded-xl border border-slate-800 bg-slate-950 px-3.5 py-2.5">
+              <div>
+                <span class="block text-xs font-medium text-slate-200">스토캐스틱 골든크로스만</span>
+                <span class="block text-[10px] text-slate-500">골든크로스: true 종목 필터</span>
+              </div>
+              <input id="chkGolden" type="checkbox" class="h-4 w-4 rounded border-slate-600 bg-slate-800 text-indigo-500" />
+            </label>
+
+            <div class="rounded-xl border border-indigo-500/20 bg-indigo-500/5 p-3 text-[11px] leading-relaxed text-slate-400">
+              💡 <strong class="text-slate-200">사용 팁:</strong> PC에서 <code class="text-indigo-300">screener.py</code>를 돌린 뒤 생성된 <code class="text-indigo-300">screener_results.json</code>을 이 화면 아무 곳에나 끌어다 놓으세요.
+            </div>
+          </div>
+        </aside>
+
+        <!-- 우측 결과 테이블 -->
+        <section class="lg:col-span-9">
+          <div class="rounded-2xl border border-slate-800 bg-slate-900">
+            <!-- 조건 탭 -->
+            <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-4 pt-3 sm:px-5">
+              <div class="flex flex-wrap gap-1">
+                <button data-cond="ALL" class="cond-tab rounded-t-xl border-b-2 border-indigo-500 bg-slate-800/70 px-3.5 py-2.5 text-xs font-bold text-white">
+                  전체 <span id="tabCntAll" class="num ml-1 rounded-full bg-slate-700 px-1.5 py-0.5 text-[10px]">0</span>
+                </button>
+                <button data-cond="조건1" class="cond-tab rounded-t-xl border-b-2 border-transparent px-3.5 py-2.5 text-xs font-medium text-slate-400 hover:text-slate-200">
+                  조건1 (BB하단) <span id="tabCnt1" class="num ml-1 rounded-full bg-cyan-500/20 px-1.5 py-0.5 text-[10px] text-cyan-300">0</span>
+                </button>
+                <button data-cond="조건2" class="cond-tab rounded-t-xl border-b-2 border-transparent px-3.5 py-2.5 text-xs font-medium text-slate-400 hover:text-slate-200">
+                  조건2 (RSI+스토캐스틱) <span id="tabCnt2" class="num ml-1 rounded-full bg-violet-500/20 px-1.5 py-0.5 text-[10px] text-violet-300">0</span>
+                </button>
+                <button data-cond="BOTH" class="cond-tab rounded-t-xl border-b-2 border-transparent px-3.5 py-2.5 text-xs font-medium text-slate-400 hover:text-slate-200">
+                  동시충족 <span id="tabCntBoth" class="num ml-1 rounded-full bg-rose-500/20 px-1.5 py-0.5 text-[10px] text-rose-300">0</span>
+                </button>
+              </div>
+              <span class="pb-2 text-[11px] text-slate-500">행 클릭 → 수급 차트 · 외부 공시 · AI 리포트</span>
+            </div>
+
+            <div class="overflow-x-auto">
+              <table class="w-full min-w-[980px] text-left text-xs">
+                <thead class="border-b border-slate-800 bg-slate-950/70 text-[11px] font-semibold text-slate-400">
+                  <tr>
+                    <th class="w-10 px-3 py-3 text-center">관심</th>
+                    <th class="px-3 py-3">종목명 / 티커</th>
+                    <th class="px-3 py-3 text-right">종가 / 등락률</th>
+                    <th class="px-3 py-3 text-right">거래대금</th>
+                    <th class="px-3 py-3 text-right">BB하단대비</th>
+                    <th class="px-3 py-3 text-right">RSI(14)</th>
+                    <th class="px-3 py-3 text-center">Stoch K/D</th>
+                    <th class="px-3 py-3 text-center">통과조건</th>
+                    <th class="px-3 py-3 text-right">5일 수급(외/기)</th>
+                    <th class="px-4 py-3 text-center">AI 평가</th>
+                  </tr>
+                </thead>
+                <tbody id="stockTableBody" class="divide-y divide-slate-800/70"></tbody>
+              </table>
+            </div>
+            <div id="screenerEmpty" class="hidden py-16 text-center text-xs text-slate-400">
+              현재 필터 조건에 해당하는 종목이 없습니다. 좌측 필터를 완화하거나 JSON 파일을 불러와 보세요.
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
+
+    <!-- ========================================================= -->
+    <!-- 페이지 2: ⭐ 관심 종목 (List Table View + 내일 시초가)      -->
+    <!-- ========================================================= -->
+    <div id="page-watchlist" class="page-section hidden space-y-5">
+      <div class="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-800 bg-slate-900 p-5">
+        <div class="flex flex-wrap items-center gap-5">
+          <div>
+            <h2 class="text-base font-bold text-white">⭐ 관심 종목 &amp; 내일 시초가 매수 계획</h2>
+            <p class="text-xs text-slate-400">내일 오전 9시 시초가에 진입할 종목을 🔥 표시하고, 갭상승 컷(최대 진입가)과 목표/손절가를 미리 정해두세요.</p>
+          </div>
+          <div class="flex items-center gap-1 rounded-xl border border-slate-800 bg-slate-950 p-1">
+            <button onclick="setWatchlistFilter('ALL')" id="wlFilterAll" class="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-bold text-white">전체 (<span id="wlCntAll">0</span>)</button>
+            <button onclick="setWatchlistFilter('TOMORROW')" id="wlFilterTomorrow" class="rounded-lg px-3 py-1.5 text-xs font-medium text-slate-400 hover:text-white">🔥 내일 시초가 예정만 (<span id="wlCntTomorrow">0</span>)</button>
+          </div>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+          <select id="wlSortSelect" onchange="renderWatchlist()" class="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-200">
+            <option value="date_desc">정렬: 추가일 최신순</option>
+            <option value="date_asc">정렬: 추가일 오래된순</option>
+            <option value="change_desc">정렬: 등락률 높은순</option>
+          </select>
+          <button onclick="openWatchlistModal()" class="rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-indigo-500">
+            + 관심 종목 추가
+          </button>
+        </div>
+      </div>
+
+      <div class="rounded-2xl border border-slate-800 bg-slate-900">
+        <div class="overflow-x-auto">
+          <table class="w-full min-w-[1140px] text-left text-xs">
+            <thead class="border-b border-slate-800 bg-slate-950/70 text-[11px] font-semibold text-slate-400">
+              <tr>
+                <th class="w-24 px-4 py-3.5 text-center">내일 시초가</th>
+                <th class="px-3 py-3.5">추가일</th>
+                <th class="px-3 py-3.5">종목명 / 티커</th>
+                <th class="px-3 py-3.5 text-right">기준가 / 등락률</th>
+                <th class="px-3 py-3.5">AI 등급 / 조건</th>
+                <th class="px-3 py-3.5 text-right">최대 진입가(갭컷)</th>
+                <th class="px-3 py-3.5 text-right">목표가 / 손절가</th>
+                <th class="px-3 py-3.5">메모</th>
+                <th class="px-4 py-3.5 text-center">액션</th>
+              </tr>
+            </thead>
+            <tbody id="watchlistTableBody" class="divide-y divide-slate-800/70"></tbody>
+          </table>
+        </div>
+        <div id="watchlistEmpty" class="hidden py-16 text-center text-xs text-slate-400">
+          표시할 관심 종목이 없습니다. 스크리너에서 ☆를 눌러 추가해 보세요.
+        </div>
+      </div>
+    </div>
+
+    <!-- ========================================================= -->
+    <!-- 페이지 3: 💼 매매 / 수익률 (Active Holdings)               -->
+    <!-- ========================================================= -->
+    <div id="page-portfolio" class="page-section hidden space-y-5">
+      <!-- KPI 4개 -->
+      <section class="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <div class="rounded-2xl border border-slate-800 bg-slate-900 p-4">
+          <span class="text-xs text-slate-400">총 평가금액</span>
+          <div id="pfKpiEval" class="num mt-2 font-mono text-xl font-bold text-white sm:text-2xl">0원</div>
+        </div>
+        <div class="rounded-2xl border border-slate-800 bg-slate-900 p-4">
+          <span class="text-xs text-slate-400">총 매입금액</span>
+          <div id="pfKpiCost" class="num mt-2 font-mono text-xl font-bold text-slate-200 sm:text-2xl">0원</div>
+        </div>
+        <div class="rounded-2xl border border-slate-800 bg-slate-900 p-4">
+          <span class="text-xs text-slate-400">총 평가손익 / 수익률</span>
+          <div id="pfKpiUnrealized" class="num mt-2 font-mono text-xl font-bold text-white sm:text-2xl">0원</div>
+          <div id="pfKpiUnrealizedPct" class="num mt-0.5 font-mono text-xs font-bold text-slate-400">0.00%</div>
+        </div>
+        <div class="rounded-2xl border border-slate-800 bg-slate-900 p-4">
+          <span class="text-xs text-slate-400">보유 종목 수</span>
+          <div class="mt-2 flex items-baseline gap-1">
+            <span id="pfKpiCount" class="num font-mono text-2xl font-bold text-indigo-400">0</span>
+            <span class="text-xs text-slate-400">종목</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- 차트 2개 -->
+      <section class="grid grid-cols-1 gap-5 lg:grid-cols-2">
+        <div class="rounded-2xl border border-slate-800 bg-slate-900 p-5">
+          <h3 class="mb-3 text-sm font-bold text-white">포트폴리오 비중</h3>
+          <div class="h-56 w-full"><canvas id="pfDonutChart"></canvas></div>
+        </div>
+        <div class="rounded-2xl border border-slate-800 bg-slate-900 p-5">
+          <h3 class="mb-3 text-sm font-bold text-white">보유 종목별 수익률 (%)</h3>
+          <div class="h-56 w-full"><canvas id="pfReturnChart"></canvas></div>
+        </div>
+      </section>
+
+      <!-- 보유 종목 테이블 -->
+      <section class="rounded-2xl border border-slate-800 bg-slate-900">
+        <div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 px-5 py-4">
+          <div>
+            <h3 class="text-sm font-bold text-white">현재 보유 종목</h3>
+            <p class="text-[11px] text-slate-400">현재가 입력칸을 수정하면 평가손익과 수익률이 즉시 재계산됩니다.</p>
+          </div>
+          <button onclick="openBuyModal()" class="rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-indigo-500">
+            + 수동 매수 추가
+          </button>
+        </div>
+        <div class="overflow-x-auto">
+          <table class="w-full min-w-[1100px] text-left text-xs">
+            <thead class="border-b border-slate-800 bg-slate-950/70 text-[11px] font-semibold text-slate-400">
+              <tr>
+                <th class="px-4 py-3.5">종목명 / 티커</th>
+                <th class="px-3 py-3.5">매수일</th>
+                <th class="px-3 py-3.5">진입 태그</th>
+                <th class="px-3 py-3.5 text-right">매수가</th>
+                <th class="px-3 py-3.5 text-right">현재가 (수정가능)</th>
+                <th class="px-3 py-3.5 text-right">수량</th>
+                <th class="px-3 py-3.5 text-right">평가손익 / 수익률</th>
+                <th class="px-3 py-3.5 text-center">목표/손절 상태</th>
+                <th class="px-4 py-3.5 text-center">액션</th>
+              </tr>
+            </thead>
+            <tbody id="holdingsTableBody" class="divide-y divide-slate-800/70"></tbody>
+          </table>
+        </div>
+        <div id="holdingsEmpty" class="hidden py-14 text-center text-xs text-slate-400">현재 보유 중인 종목이 없습니다.</div>
+      </section>
+    </div>
+
+    <!-- ========================================================= -->
+    <!-- 페이지 4: 📈 My Historical Return                          -->
+    <!-- ========================================================= -->
+    <div id="page-historical" class="page-section hidden space-y-5">
+      <!-- KPI 4개 -->
+      <section class="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <div class="rounded-2xl border border-slate-800 bg-slate-900 p-4">
+          <span class="text-xs text-slate-400">누적 실현손익</span>
+          <div id="histKpiTotalPnl" class="num mt-2 font-mono text-xl font-bold text-white sm:text-2xl">0원</div>
+        </div>
+        <div class="rounded-2xl border border-slate-800 bg-slate-900 p-4">
+          <span class="text-xs text-slate-400">평균 수익률</span>
+          <div id="histKpiAvgPct" class="num mt-2 font-mono text-xl font-bold text-white sm:text-2xl">0.00%</div>
+        </div>
+        <div class="rounded-2xl border border-slate-800 bg-slate-900 p-4">
+          <span class="text-xs text-slate-400">매매 승률</span>
+          <div id="histKpiWinRate" class="num mt-2 font-mono text-xl font-bold text-white sm:text-2xl">0.0%</div>
+          <div id="histKpiWinLoss" class="mt-0.5 text-[11px] text-slate-400">익절 0건 / 손절 0건</div>
+        </div>
+        <div class="rounded-2xl border border-slate-800 bg-slate-900 p-4">
+          <span class="text-xs text-slate-400">최고 수익 종목</span>
+          <div id="histKpiBestName" class="mt-2 truncate text-lg font-bold text-white">-</div>
+          <div id="histKpiBestPct" class="num mt-0.5 font-mono text-xs font-bold text-red-400">-</div>
+        </div>
+      </section>
+
+      <!-- 전략별 승률 검증 미니 바 -->
+      <section class="grid grid-cols-1 gap-3 md:grid-cols-2">
+        <div class="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-900/90 px-5 py-3.5">
+          <span class="text-xs font-bold text-slate-300">📊 진입 조건별 성과</span>
+          <div class="flex flex-wrap items-center gap-4 text-xs">
+            <div id="stratCond1" class="flex items-center gap-1.5"><span class="rounded bg-cyan-500/15 px-1.5 py-0.5 text-[10px] font-bold text-cyan-300">조건1</span> <span class="num text-slate-300">-</span></div>
+            <div id="stratCond2" class="flex items-center gap-1.5"><span class="rounded bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-bold text-violet-300">조건2</span> <span class="num text-slate-300">-</span></div>
+          </div>
+        </div>
+        <div class="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-900/90 px-5 py-3.5">
+          <span class="text-xs font-bold text-slate-300">🤖 AI 등급별 성과</span>
+          <div class="flex flex-wrap items-center gap-4 text-xs">
+            <div id="stratAiStrong" class="flex items-center gap-1.5"><span class="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-bold text-emerald-300">강력관심</span> <span class="num text-slate-300">-</span></div>
+            <div id="stratAiSplit" class="flex items-center gap-1.5"><span class="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-bold text-amber-300">분할매수 고려</span> <span class="num text-slate-300">-</span></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 차트 2개 -->
+      <section class="grid grid-cols-1 gap-5 lg:grid-cols-2">
+        <div class="rounded-2xl border border-slate-800 bg-slate-900 p-5">
+          <h3 class="mb-3 text-sm font-bold text-white">종목별 실현 수익률 (%)</h3>
+          <div class="h-56 w-full"><canvas id="histStockReturnChart"></canvas></div>
+        </div>
+        <div class="rounded-2xl border border-slate-800 bg-slate-900 p-5">
+          <h3 class="mb-3 text-sm font-bold text-white">누적 실현손익 추이 (매도일순)</h3>
+          <div class="h-56 w-full"><canvas id="histCumPnlChart"></canvas></div>
+        </div>
+      </section>
+
+      <!-- 과거 매매 테이블 -->
+      <section class="rounded-2xl border border-slate-800 bg-slate-900">
+        <div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 px-5 py-4">
+          <div class="flex items-center gap-1 rounded-xl border border-slate-800 bg-slate-950 p-1">
+            <button onclick="setHistViewMode('grouped')" id="histModeGrouped" class="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-bold text-white">종목별 합산 보기</button>
+            <button onclick="setHistViewMode('individual')" id="histModeIndividual" class="rounded-lg px-3 py-1.5 text-xs font-medium text-slate-400 hover:text-white">개별 매매 건별 보기</button>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <select id="histResultFilter" onchange="renderHistorical()" class="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-200">
+              <option value="ALL">결과: 전체</option>
+              <option value="WIN">익절만 (+)</option>
+              <option value="LOSS">손절만 (-)</option>
+            </select>
+            <input id="histSearchInput" oninput="renderHistorical()" type="text" placeholder="종목명/티커 검색..." class="w-40 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none sm:w-48" />
+            <button onclick="openHistAddModal()" class="rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-indigo-500">
+              + 과거 매매 추가
+            </button>
+          </div>
+        </div>
+
+        <div class="overflow-x-auto">
+          <table class="w-full min-w-[1040px] text-left text-xs">
+            <thead id="histTableHead" class="border-b border-slate-800 bg-slate-950/70 text-[11px] font-semibold text-slate-400"></thead>
+            <tbody id="histTableBody" class="divide-y divide-slate-800/70"></tbody>
+          </table>
+        </div>
+        <div id="histEmpty" class="hidden py-14 text-center text-xs text-slate-400">조건에 해당하는 과거 매매 내역이 없습니다.</div>
+      </section>
+    </div>
+  </main>
+
+  <!-- ========================================================= -->
+  <!-- 우측 종목 상세 슬라이드 오버 패널                          -->
+  <!-- ========================================================= -->
+  <div id="detailOverlay" class="fixed inset-0 z-40 hidden bg-black/65 backdrop-blur-xs" onclick="closeDetailPanel()"></div>
+  <aside id="detailPanel" class="panel-exit fixed right-0 top-0 z-50 flex h-full w-full max-w-xl flex-col border-l border-slate-800 bg-slate-900 shadow-2xl transition-transform duration-300 ease-out">
+    <div class="border-b border-slate-800 px-6 py-4">
+      <div class="flex items-start justify-between">
+        <div>
+          <div class="flex items-center gap-2">
+            <span id="dpMarket" class="rounded px-2 py-0.5 text-[10px] font-bold"></span>
+            <span id="dpTicker" class="font-mono text-xs text-slate-400"></span>
+          </div>
+          <h3 id="dpName" class="mt-1 text-xl font-bold text-white">-</h3>
+        </div>
+        <button onclick="closeDetailPanel()" class="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white">✕</button>
+      </div>
+
+      <!-- 외부 검증 링크 + 빠른 액션 버튼 -->
+      <div class="mt-3 flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap gap-1.5">
+          <a id="dpLinkNaver" href="#" target="_blank" rel="noopener noreferrer" class="rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:border-emerald-500/50 hover:text-emerald-300">네이버 금융 ↗</a>
+          <a id="dpLinkNews" href="#" target="_blank" rel="noopener noreferrer" class="rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:border-sky-500/50 hover:text-sky-300">네이버 뉴스 ↗</a>
+          <a id="dpLinkDart" href="https://dart.fss.or.kr/dsab007/main.do?option=corp" target="_blank" rel="noopener noreferrer" class="rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:border-amber-500/50 hover:text-amber-300">DART 공시 ↗</a>
+        </div>
+        <div class="flex gap-1.5">
+          <button id="dpBtnWatch" class="rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1 text-[11px] font-bold text-amber-300 hover:bg-slate-700">⭐ 관심</button>
+          <button id="dpBtnBuy" class="rounded-lg bg-red-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-red-500">🛒 매수 기록하기</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="flex-1 space-y-5 overflow-y-auto px-6 py-5">
+      <!-- 주요 지표 요약 그리드 -->
+      <div class="grid grid-cols-2 gap-2.5 sm:grid-cols-5">
+        <div class="rounded-xl border border-slate-800 bg-slate-950 p-3">
+          <span class="block text-[10px] text-slate-400">종가</span>
+          <span id="dpPrice" class="num mt-0.5 block font-mono text-sm font-bold text-white">-</span>
+          <span id="dpChange" class="num font-mono text-[10px] font-semibold">-</span>
+        </div>
+        <div class="rounded-xl border border-slate-800 bg-slate-950 p-3">
+          <span class="block text-[10px] text-slate-400">BB하단대비</span>
+          <span id="dpBbDiff" class="num mt-0.5 block font-mono text-sm font-bold text-cyan-300">-</span>
+        </div>
+        <div class="rounded-xl border border-slate-800 bg-slate-950 p-3">
+          <span class="block text-[10px] text-slate-400">RSI(14)</span>
+          <span id="dpRsi" class="num mt-0.5 block font-mono text-sm font-bold text-violet-300">-</span>
+        </div>
+        <div class="rounded-xl border border-slate-800 bg-slate-950 p-3">
+          <span class="block text-[10px] text-slate-400">Stoch K/D</span>
+          <span id="dpStoch" class="num mt-0.5 block font-mono text-xs font-bold text-slate-200">-</span>
+        </div>
+        <div class="rounded-xl border border-slate-800 bg-slate-950 p-3">
+          <span class="block text-[10px] text-slate-400">외국인 비중</span>
+          <span id="dpForeignRatio" class="num mt-0.5 block font-mono text-sm font-bold text-amber-300">-</span>
+        </div>
+      </div>
+
+      <!-- Gemini AI 분석 리포트 카드 -->
+      <div class="rounded-2xl border border-indigo-500/30 bg-gradient-to-br from-indigo-950/60 to-slate-900 p-4">
+        <div class="mb-2.5 flex items-center justify-between">
+          <h4 class="text-sm font-bold text-white">🤖 Gemini AI 매수 타이밍 분석</h4>
+          <span id="dpAiBadge" class="rounded-full px-2.5 py-0.5 text-xs font-bold">-</span>
+        </div>
+        <pre id="dpAiText" class="whitespace-pre-wrap font-sans text-xs leading-relaxed text-slate-200">-</pre>
+      </div>
+
+      <!-- 최근 5거래일 외인/기관 순매수 차트 -->
+      <div class="rounded-2xl border border-slate-800 bg-slate-950 p-4">
+        <h4 class="mb-1 text-xs font-bold text-white">최근 5거래일 외인 / 기관 순매수 (주)</h4>
+        <p id="dpSupplySummary" class="mb-3 text-[11px] leading-relaxed text-slate-400">-</p>
+        <div class="h-48 w-full"><canvas id="flowChart"></canvas></div>
+      </div>
+    </div>
+  </aside>
+
+  <!-- ========================================================= -->
+  <!-- 모달 1: 관심 종목 추가/수정                                -->
+  <!-- ========================================================= -->
+  <div id="watchlistModal" class="fixed inset-0 z-50 hidden items-center justify-center bg-black/75 p-4 backdrop-blur-xs">
+    <div class="w-full max-w-md rounded-2xl border border-slate-700 bg-slate-900 p-6 shadow-2xl">
+      <div class="mb-4 flex items-center justify-between">
+        <h3 id="wlModalTitle" class="text-base font-bold text-white">관심 종목 &amp; 매수 계획</h3>
+        <button onclick="closeModal('watchlistModal')" class="text-slate-400 hover:text-white">✕</button>
+      </div>
+      <form id="watchlistForm" class="space-y-3 text-xs">
+        <input type="hidden" id="wlEditId" />
+        <div class="grid grid-cols-2 gap-3">
+          <div>
+            <label class="mb-1 block text-slate-300">종목명 *</label>
+            <input id="wlName" required type="text" class="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-white" />
+          </div>
+          <div>
+            <label class="mb-1 block text-slate-300">티커 *</label>
+            <input id="wlTicker" required type="text" class="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-white" />
+          </div>
+        </div>
+        <div class="grid grid-cols-2 gap-3">
+          <div>
+            <label class="mb-1 block text-slate-300">기준가(원) *</label>
+            <input id="wlPrice" required type="number" min="1" class="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-white" />
+          </div>
+          <div>
+            <label class="mb-1 block text-slate-300">추가일 *</label>
+            <input id="wlAddedDate" required type="date" class="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-white" />
+          </div>
+        </div>
+        <div class="grid grid-cols-3 gap-2.5">
+          <div>
+            <label class="mb-1 block text-amber-300">최대 진입가(갭컷)</label>
+            <input id="wlMaxEntry" type="number" min="0" placeholder="예: 57000" class="w-full rounded-xl border border-slate-700 bg-slate-950 px-2.5 py-2 text-white" />
+          </div>
+          <div>
+            <label class="mb-1 block text-red-400">목표가(익절)</label>
+            <input id="wlTargetPrice" type="number" min="0" placeholder="예: 61000" class="w-full rounded-xl border border-slate-700 bg-slate-950 px-2.5 py-2 text-white" />
+          </div>
+          <div>
+            <label class="mb-1 block text-blue-400">손절가</label>
+            <input id="wlStopPrice" type="number" min="0" placeholder="예: 53000" class="w-full rounded-xl border border-slate-700 bg-slate-950 px-2.5 py-2 text-white" />
+          </div>
+        </div>
+        <div>
+          <label class="mb-1 block text-slate-300">한 줄 메모</label>
+          <input id="wlMemo" type="text" placeholder="시초가 진입 조건, 분할 매수 계획 등" class="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-white" />
+        </div>
+        <label class="flex cursor-pointer items-center gap-2 pt-1 text-slate-200">
+          <input id="wlTomorrow" type="checkbox" class="h-4 w-4 rounded border-slate-600 bg-slate-800 text-indigo-500" />
+          <span>🔥 내일 9시 시초가 매수 예정으로 표시</span>
+        </label>
+        <div class="flex justify-end gap-2 pt-2">
+          <button type="button" onclick="closeModal('watchlistModal')" class="rounded-xl border border-slate-700 px-4 py-2 text-slate-300 hover:bg-slate-800">취소</button>
+          <button type="submit" class="rounded-xl bg-indigo-600 px-4 py-2 font-bold text-white hover:bg-indigo-500">저장</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ========================================================= -->
+  <!-- 모달 2: 매수 기록 추가                                     -->
+  <!-- ========================================================= -->
+  <div id="buyModal" class="fixed inset-0 z-50 hidden items-center justify-center bg-black/75 p-4 backdrop-blur-xs">
+    <div class="w-full max-w-md rounded-2xl border border-slate-700 bg-slate-900 p-6 shadow-2xl">
+      <div class="mb-4 flex items-center justify-between">
+        <h3 class="text-base font-bold text-white">매수 기록 추가</h3>
+        <button onclick="closeModal('buyModal')" class="text-slate-400 hover:text-white">✕</button>
+      </div>
+      <form id="buyForm" class="space-y-3 text-xs">
+        <div class="grid grid-cols-2 gap-3">
+          <div>
+            <label class="mb-1 block text-slate-300">종목명 *</label>
+            <input id="buyName" required type="text" class="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-white" />
+          </div>
+          <div>
+            <label class="mb-1 block text-slate-300">티커 *</label>
+            <input id="buyTicker" required type="text" class="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-white" />
+          </div>
+        </div>
+        <div class="grid grid-cols-3 gap-2.5">
+          <div>
+            <label class="mb-1 block text-slate-300">매수일 *</label>
+            <input id="buyDate" required type="date" class="w-full rounded-xl border border-slate-700 bg-slate-950 px-2.5 py-2 text-white" />
+          </div>
+          <div>
+            <label class="mb-1 block text-slate-300">매수가(원) *</label>
+            <input id="buyPrice" required type="number" min="1" class="w-full rounded-xl border border-slate-700 bg-slate-950 px-2.5 py-2 text-white" />
+          </div>
+          <div>
+            <label class="mb-1 block text-slate-300">수량(주) *</label>
+            <input id="buyQty" required type="number" min="1" value="10" class="w-full rounded-xl border border-slate-700 bg-slate-950 px-2.5 py-2 text-white" />
+          </div>
+        </div>
+        <div class="grid grid-cols-2 gap-3">
+          <div>
+            <label class="mb-1 block text-slate-300">진입 조건 태그</label>
+            <select id="buyCondTag" class="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-white">
+              <option value="조건1">조건1 (BB하단)</option>
+              <option value="조건2">조건2 (RSI+스토캐스틱)</option>
+              <option value="조건1+조건2">조건1+조건2 동시</option>
+              <option value="수동진입">수동진입</option>
+            </select>
+          </div>
+          <div>
+            <label class="mb-1 block text-slate-300">당시 AI 등급</label>
+            <select id="buyAiTag" class="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-white">
+              <option value="강력관심">강력관심</option>
+              <option value="분할매수 고려">분할매수 고려</option>
+              <option value="관망">관망</option>
+              <option value="미분석">미분석</option>
+            </select>
+          </div>
+        </div>
+        <div class="grid grid-cols-2 gap-3">
+          <div>
+            <label class="mb-1 block text-red-400">목표가(익절)</label>
+            <input id="buyTargetPrice" type="number" min="0" class="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-white" />
+          </div>
+          <div>
+            <label class="mb-1 block text-blue-400">손절가</label>
+            <input id="buyStopPrice" type="number" min="0" class="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-white" />
+          </div>
+        </div>
+        <div>
+          <label class="mb-1 block text-slate-300">매수 메모</label>
+          <input id="buyMemo" type="text" placeholder="진입 근거 기록" class="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-white" />
+        </div>
+        <div class="flex justify-end gap-2 pt-2">
+          <button type="button" onclick="closeModal('buyModal')" class="rounded-xl border border-slate-700 px-4 py-2 text-slate-300 hover:bg-slate-800">취소</button>
+          <button type="submit" class="rounded-xl bg-red-600 px-4 py-2 font-bold text-white hover:bg-red-500">매수 저장</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ========================================================= -->
+  <!-- 모달 3: 매도 처리 (매도 사유 태그 + 실시간 손익 미리보기)    -->
+  <!-- ========================================================= -->
+  <div id="sellModal" class="fixed inset-0 z-50 hidden items-center justify-center bg-black/75 p-4 backdrop-blur-xs">
+    <div class="w-full max-w-md rounded-2xl border border-slate-700 bg-slate-900 p-6 shadow-2xl">
+      <div class="mb-4 flex items-center justify-between">
+        <h3 class="text-base font-bold text-white">매도 처리 → My Historical Return</h3>
+        <button onclick="closeModal('sellModal')" class="text-slate-400 hover:text-white">✕</button>
+      </div>
+      <form id="sellForm" class="space-y-3 text-xs">
+        <input type="hidden" id="sellHoldingId" />
+        <div class="rounded-xl border border-slate-800 bg-slate-950 p-3">
+          <div id="sellStockInfo" class="font-bold text-white">-</div>
+          <div id="sellStockSub" class="mt-0.5 text-[11px] text-slate-400">-</div>
+        </div>
+        <div class="grid grid-cols-3 gap-2.5">
+          <div>
+            <label class="mb-1 block text-slate-300">매도일 *</label>
+            <input id="sellDate" required type="date" class="w-full rounded-xl border border-slate-700 bg-slate-950 px-2.5 py-2 text-white" />
+          </div>
+          <div>
+            <label class="mb-1 block text-slate-300">매도가(원) *</label>
+            <input id="sellPrice" required type="number" min="1" oninput="updateSellPreview()" class="w-full rounded-xl border border-slate-700 bg-slate-950 px-2.5 py-2 text-white" />
+          </div>
+          <div>
+            <label class="mb-1 block text-slate-300">매도 수량 *</label>
+            <input id="sellQty" required type="number" min="1" oninput="updateSellPreview()" class="w-full rounded-xl border border-slate-700 bg-slate-950 px-2.5 py-2 text-white" />
+          </div>
+        </div>
+        <div>
+          <label class="mb-1 block text-slate-300">매도 사유 태그 *</label>
+          <select id="sellReason" class="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-white">
+            <option value="목표가 익절">목표가 익절</option>
+            <option value="손절">손절</option>
+            <option value="본전 청산">본전 청산</option>
+            <option value="기간 만료">기간 만료</option>
+            <option value="기타">기타</option>
+          </select>
+        </div>
+        <div class="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-950 px-4 py-3">
+          <span class="text-slate-400">예상 실현손익 / 수익률</span>
+          <div class="num font-mono text-right">
+            <span id="sellPreviewPnl" class="font-bold text-white">0원</span>
+            <span id="sellPreviewPct" class="ml-1.5 font-bold text-slate-400">(0.00%)</span>
+          </div>
+        </div>
+        <div>
+          <label class="mb-1 block text-slate-300">매도 메모</label>
+          <input id="sellMemo" type="text" placeholder="복기 내용 기록" class="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-white" />
+        </div>
+        <div class="flex justify-end gap-2 pt-2">
+          <button type="button" onclick="closeModal('sellModal')" class="rounded-xl border border-slate-700 px-4 py-2 text-slate-300 hover:bg-slate-800">취소</button>
+          <button type="submit" class="rounded-xl bg-blue-600 px-4 py-2 font-bold text-white hover:bg-blue-500">매도 확정</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ========================================================= -->
+  <!-- 모달 4: 과거 매매 수동 추가                                -->
+  <!-- ========================================================= -->
+  <div id="histAddModal" class="fixed inset-0 z-50 hidden items-center justify-center bg-black/75 p-4 backdrop-blur-xs">
+    <div class="w-full max-w-md rounded-2xl border border-slate-700 bg-slate-900 p-6 shadow-2xl">
+      <div class="mb-4 flex items-center justify-between">
+        <h3 class="text-base font-bold text-white">과거 매매 내역 수동 추가</h3>
+        <button onclick="closeModal('histAddModal')" class="text-slate-400 hover:text-white">✕</button>
+      </div>
+      <form id="histAddForm" class="space-y-3 text-xs">
+        <div class="grid grid-cols-2 gap-3">
+          <div>
+            <label class="mb-1 block text-slate-300">종목명 *</label>
+            <input id="histName" required type="text" class="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-white" />
+          </div>
+          <div>
+            <label class="mb-1 block text-slate-300">티커 *</label>
+            <input id="histTicker" required type="text" class="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-white" />
+          </div>
+        </div>
+        <div class="grid grid-cols-2 gap-3">
+          <div>
+            <label class="mb-1 block text-slate-300">매수일 *</label>
+            <input id="histBuyDate" required type="date" class="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-white" />
+          </div>
+          <div>
+            <label class="mb-1 block text-slate-300">매도일 *</label>
+            <input id="histSellDate" required type="date" class="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-white" />
+          </div>
+        </div>
+        <div class="grid grid-cols-3 gap-2.5">
+          <div>
+            <label class="mb-1 block text-slate-300">매수가 *</label>
+            <input id="histBuyPrice" required type="number" min="1" class="w-full rounded-xl border border-slate-700 bg-slate-950 px-2.5 py-2 text-white" />
+          </div>
+          <div>
+            <label class="mb-1 block text-slate-300">매도가 *</label>
+            <input id="histSellPrice" required type="number" min="1" class="w-full rounded-xl border border-slate-700 bg-slate-950 px-2.5 py-2 text-white" />
+          </div>
+          <div>
+            <label class="mb-1 block text-slate-300">수량 *</label>
+            <input id="histQty" required type="number" min="1" value="10" class="w-full rounded-xl border border-slate-700 bg-slate-950 px-2.5 py-2 text-white" />
+          </div>
+        </div>
+        <div class="grid grid-cols-3 gap-2">
+          <div>
+            <label class="mb-1 block text-slate-300">진입 조건</label>
+            <select id="histCondTag" class="w-full rounded-xl border border-slate-700 bg-slate-950 px-2 py-2 text-white">
+              <option value="조건1">조건1</option>
+              <option value="조건2">조건2</option>
+              <option value="조건1+조건2">조건1+조건2</option>
+              <option value="수동진입">수동진입</option>
+            </select>
+          </div>
+          <div>
+            <label class="mb-1 block text-slate-300">AI 등급</label>
+            <select id="histAiTag" class="w-full rounded-xl border border-slate-700 bg-slate-950 px-2 py-2 text-white">
+              <option value="강력관심">강력관심</option>
+              <option value="분할매수 고려">분할매수 고려</option>
+              <option value="관망">관망</option>
+            </select>
+          </div>
+          <div>
+            <label class="mb-1 block text-slate-300">매도 사유</label>
+            <select id="histReason" class="w-full rounded-xl border border-slate-700 bg-slate-950 px-2 py-2 text-white">
+              <option value="목표가 익절">목표가 익절</option>
+              <option value="손절">손절</option>
+              <option value="본전 청산">본전 청산</option>
+              <option value="기간 만료">기간 만료</option>
+              <option value="기타">기타</option>
+            </select>
+          </div>
+        </div>
+        <div class="flex justify-end gap-2 pt-2">
+          <button type="button" onclick="closeModal('histAddModal')" class="rounded-xl border border-slate-700 px-4 py-2 text-slate-300 hover:bg-slate-800">취소</button>
+          <button type="submit" class="rounded-xl bg-indigo-600 px-4 py-2 font-bold text-white hover:bg-indigo-500">기록 추가</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 토스트 알림 -->
+  <div id="toast" class="pointer-events-none fixed bottom-5 right-5 z-[90] translate-y-4 rounded-xl border border-slate-700 bg-slate-800/95 px-4 py-3 text-xs font-medium text-white opacity-0 shadow-2xl transition-all duration-300"></div>
+
+  <script>
+    const TODAY_STR = new Date().toISOString().slice(0, 10);
+
+    // =========================================================
+    // 1. 로컬 스토리지 키 & 기본 샘플 데이터
+    // =========================================================
+    const LS_KEYS = {
+      screener: "kstock_screener_data_v2",
+      wl: "kstock_watchlist_v2",
+      holdings: "kstock_holdings_v2",
+      closed: "kstock_closed_trades_v2"
+    };
+
+    const SAMPLE_SCREENER_PAYLOAD = {
+      isSample: true,
+      date: TODAY_STR,
+      updated_at: `${TODAY_STR} 16:05 KST`,
+      total_scanned: 142,
+      success_count: 140,
+      error_count: 2,
+      stocks: [
+        {
+          "시장": "KOSPI", "티커": "005930", "종목명": "삼성전자", "종가": 56400, "등락률(%)": 1.26,
+          "거래대금(억)": 8420.5, "BB하단대비(%)": 0.85, "RSI": 31.4, "STOCH_K": 24.8, "STOCH_D": 21.2,
+          "통과조건": ["조건1", "조건2"], "골든크로스": true,
+          "수급요약": "최근 5거래일 합계: 외국인 +1,420,000주 (순매수 4/5일, 보유비중 51.4%), 기관 +680,000주 (순매수 3/5일)",
+          "수급상세": { foreign_5d: [-120000, 210000, 340000, 450000, 540000], organ_5d: [-80000, 90000, 150000, 220000, 300000], foreign_sum: 1420000, organ_sum: 680000, foreign_ratio: "51.4%" },
+          "AI분석": "1. 판단 등급: 강력관심\n2. 핵심 근거: 볼린저밴드 하단 지지(+0.85%)와 RSI 과매도 구간에서 스토캐스틱 골든크로스가 동시에 발생했습니다. 최근 5거래일 외인·기관 쌍끌이 순매수가 강하게 유입되어 단기 반등 신뢰도가 높습니다.\n3. 리스크 요인: 직전 저항선(60,000원) 부근 차익 실현 매물 출회 가능성 확인 필요."
+        },
+        {
+          "시장": "KOSPI", "티커": "000660", "종목명": "SK하이닉스", "종가": 174500, "등락률(%)": 0.58,
+          "거래대금(억)": 6130.2, "BB하단대비(%)": 1.42, "RSI": 38.2, "STOCH_K": 31.5, "STOCH_D": 29.8,
+          "통과조건": ["조건1"], "골든크로스": false,
+          "수급요약": "최근 5거래일 합계: 외국인 +215,000주 (순매수 3/5일, 보유비중 54.8%), 기관 -42,000주 (순매수 2/5일)",
+          "수급상세": { foreign_5d: [-45000, 30000, 65000, 80000, 85000], organ_5d: [-30000, -25000, 10000, -12000, 15000], foreign_sum: 215000, organ_sum: -42000, foreign_ratio: "54.8%" },
+          "AI분석": "1. 판단 등급: 분할매수 고려\n2. 핵심 근거: 볼린저밴드 하단 부근에서 외국인 순매수가 4거래일 연속 유입되고 있습니다. 다만 기관 수급이 혼조세이므로 2~3회 분할 진입이 유리합니다.\n3. 리스크 요인: 미국 반도체 지수 변동성에 따른 시초가 갭 변동 주의."
+        },
+        {
+          "시장": "KOSDAQ", "티커": "196170", "종목명": "알테오젠", "종가": 312000, "등락률(%)": 2.13,
+          "거래대금(억)": 2980.0, "BB하단대비(%)": 3.85, "RSI": 33.7, "STOCH_K": 27.4, "STOCH_D": 25.1,
+          "통과조건": ["조건2"], "골든크로스": true,
+          "수급요약": "최근 5거래일 합계: 외국인 +58,400주 (순매수 4/5일, 보유비중 15.2%), 기관 +31,200주 (순매수 4/5일)",
+          "수급상세": { foreign_5d: [-5200, 11000, 14200, 18400, 20000], organ_5d: [-3100, 6200, 8100, 9500, 10500], foreign_sum: 58400, organ_sum: 31200, foreign_ratio: "15.2%" },
+          "AI분석": "1. 판단 등급: 강력관심\n2. 핵심 근거: RSI 33.7 과매도 구간에서 스토캐스틱 골든크로스가 출현했고 외인·기관 동반 매수세가 뚜렷합니다. 거래대금도 충분해 단기 추세 전환 가능성이 높습니다.\n3. 리스크 요인: 코스닥 바이오 섹터 특성상 장중 변동폭이 크므로 손절선 엄수 필요."
+        },
+        {
+          "시장": "KOSPI", "티커": "035420", "종목명": "NAVER", "종가": 191500, "등락률(%)": -1.03,
+          "거래대금(억)": 1420.8, "BB하단대비(%)": 0.45, "RSI": 34.8, "STOCH_K": 18.2, "STOCH_D": 22.4,
+          "통과조건": ["조건1"], "골든크로스": false,
+          "수급요약": "최근 5거래일 합계: 외국인 -184,000주 (순매수 1/5일, 보유비중 46.1%), 기관 -95,000주 (순매수 1/5일)",
+          "수급상세": { foreign_5d: [-42000, -51000, 12000, -48000, -55000], organ_5d: [-21000, -30000, -15000, 5000, -34000], foreign_sum: -184000, organ_sum: -95000, foreign_ratio: "46.1%" },
+          "AI분석": "1. 판단 등급: 관망\n2. 핵심 근거: 볼린저밴드 하단에 밀착했으나 외인·기관 동반 순매도가 지속되고 있습니다. 스토캐스틱 반전 신호가 확인될 때까지 성급한 진입은 보류하는 것이 안전합니다.\n3. 리스크 요인: 하단 밴드워크(추가 하락) 가능성 높음."
+        }
+      ]
+    };
+
+    const DEFAULT_WATCHLIST = [
+      {
+        id: "wl-sample-1", ticker: "005930", name: "삼성전자", market: "KOSPI",
+        currentPrice: 56400, changePct: 1.26, aiGrade: "강력관심", conds: ["조건1", "조건2"],
+        addedDate: TODAY_STR, tomorrowBuy: true, maxEntry: 57500, targetPrice: 60500, stopPrice: 54200,
+        memo: "시초가 +2% 이내면 1차 분할 진입"
+      }
+    ];
+
+    const DEFAULT_HOLDINGS = [
+      {
+        id: "h-sample-1", ticker: "196170", name: "알테오젠", buyDate: TODAY_STR,
+        buyPrice: 305000, currentPrice: 312000, qty: 5, condTag: "조건2", aiTag: "강력관심",
+        targetPrice: 330000, stopPrice: 292000, memo: "시초가 매수 체결"
+      }
+    ];
+
+    const DEFAULT_CLOSED_TRADES = [
+      {
+        id: "c-sample-1", ticker: "005380", name: "현대차", buyDate: "2026-12-10", sellDate: "2026-12-16",
+        buyPrice: 212000, sellPrice: 224500, qty: 10, condTag: "조건1", aiTag: "강력관심",
+        sellReason: "목표가 익절", memo: "BB 하단 반등 성공"
+      },
+      {
+        id: "c-sample-2", ticker: "035720", name: "카카오", buyDate: "2026-12-12", sellDate: "2026-12-18",
+        buyPrice: 42500, sellPrice: 41200, qty: 30, condTag: "조건1", aiTag: "분할매수 고려",
+        sellReason: "손절", memo: "수급 이탈로 손절선 준수"
+      }
+    ];
+
+    // =========================================================
+    // 2. 전역 상태 변수 & 로드/저장
+    // =========================================================
+    let screenerData = null;
+    let watchlist = [];
+    let holdings = [];
+    let closedTrades = [];
+
+    let currentPage = "screener";
+    let marketFilter = "ALL";
+    let condFilter = "ALL";
+    let wlFilter = "ALL";
+    let histViewMode = "grouped";
+
+    let flowChartInst = null;
+    let pfDonutInst = null;
+    let pfReturnInst = null;
+    let histStockChartInst = null;
+    let histCumChartInst = null;
+
+    function loadState() {
+      try {
+        const s = localStorage.getItem(LS_KEYS.screener);
+        screenerData = s ? JSON.parse(s) : JSON.parse(JSON.stringify(SAMPLE_SCREENER_PAYLOAD));
+      } catch {
+        screenerData = JSON.parse(JSON.stringify(SAMPLE_SCREENER_PAYLOAD));
+      }
+      try {
+        const w = localStorage.getItem(LS_KEYS.wl);
+        watchlist = w ? JSON.parse(w) : JSON.parse(JSON.stringify(DEFAULT_WATCHLIST));
+      } catch {
+        watchlist = JSON.parse(JSON.stringify(DEFAULT_WATCHLIST));
+      }
+      try {
+        const h = localStorage.getItem(LS_KEYS.holdings);
+        holdings = h ? JSON.parse(h) : JSON.parse(JSON.stringify(DEFAULT_HOLDINGS));
+      } catch {
+        holdings = JSON.parse(JSON.stringify(DEFAULT_HOLDINGS));
+      }
+      try {
+        const c = localStorage.getItem(LS_KEYS.closed);
+        closedTrades = c ? JSON.parse(c) : JSON.parse(JSON.stringify(DEFAULT_CLOSED_TRADES));
+      } catch {
+        closedTrades = JSON.parse(JSON.stringify(DEFAULT_CLOSED_TRADES));
+      }
+    }
+
+    // =========================================================
+    // 3. 실제 screener_results.json 파싱 & 자동 Fetch / 드래그앤드롭 / 백업·복원
+    // =========================================================
+    function parseAiGrade(aiText) {
+      if (!aiText || typeof aiText !== "string") return "미분석";
+      if (aiText.includes("강력관심")) return "강력관심";
+      if (aiText.includes("분할매수")) return "분할매수 고려";
+      if (aiText.includes("관망")) return "관망";
+      return "미분석";
+    }
+
+    function applyScreenerJson(jsonObj, silent = false) {
+      if (!jsonObj || !Array.isArray(jsonObj.stocks)) {
+        if (!silent) showToast("올바른 screener_results.json 형식이 아닙니다.");
+        return;
+      }
+      screenerData = {
+        isSample: false,
+        date: jsonObj.date || TODAY_STR,
+        updated_at: jsonObj.updated_at || "",
+        total_scanned: jsonObj.total_scanned ?? jsonObj.stocks.length,
+        success_count: jsonObj.success_count ?? jsonObj.stocks.length,
+        error_count: jsonObj.error_count ?? 0,
+        stocks: jsonObj.stocks
+      };
+
+      // 보유 종목 / 관심 종목의 현재가도 최신 종가로 자동 동기화
+      const priceMap = {};
+      screenerData.stocks.forEach(s => { priceMap[s["티커"]] = Number(s["종가"]); });
+      holdings.forEach(h => { if (priceMap[h.ticker]) h.currentPrice = priceMap[h.ticker]; });
+      watchlist.forEach(w => {
+        const matched = screenerData.stocks.find(s => s["티커"] === w.ticker);
+        if (matched) {
+          w.currentPrice = Number(matched["종가"]);
+          w.changePct = Number(matched["등락률(%)"] || 0);
+          w.aiGrade = parseAiGrade(matched["AI분석"]);
+          w.conds = matched["통과조건"] || w.conds;
+        }
+      });
+
+      document.getElementById("fallbackBanner").classList.add("hidden");
+      document.getElementById("fallbackBanner").classList.remove("flex");
+      saveState();
+      renderAll();
+      if (!silent) showToast(`✅ 실제 데이터 로드 완료: ${screenerData.date} (${screenerData.stocks.length}종목)`);
+    }
+
+    async function fetchLatestScreenerJson(isManual = false) {
+      const btn = document.getElementById("btnRefreshJson");
+      if (btn) btn.disabled = true;
+      try {
+        const resp = await fetch(`./screener_results.json?t=${Date.now()}`, { cache: "no-store" });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const data = await resp.json();
+        applyScreenerJson(data, !isManual);
+      } catch (err) {
+        // 로컬 미리보기 등 fetch 불가 환경에서는 안내 배너 표시 후 샘플/저장 데이터 유지
+        const banner = document.getElementById("fallbackBanner");
+        if (banner && screenerData?.isSample) {
+          banner.classList.remove("hidden");
+          banner.classList.add("flex");
+        }
+        if (isManual) showToast("최신 JSON 파일을 찾을 수 없어 현재 데이터를 유지합니다.");
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    function saveState() {
+      localStorage.setItem(LS_KEYS.screener, JSON.stringify(screenerData));
+      localStorage.setItem(LS_KEYS.wl, JSON.stringify(watchlist));
+      localStorage.setItem(LS_KEYS.holdings, JSON.stringify(holdings));
+      localStorage.setItem(LS_KEYS.closed, JSON.stringify(closedTrades));
+      updateHeaderStatus();
+    }
+
+    function handleScreenerFileSelect(e) {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      readJsonFile(file, "screener");
+      e.target.value = "";
+    }
+
+    function handleJournalRestore(e) {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      readJsonFile(file, "journal");
+      e.target.value = "";
+    }
+
+    function readJsonFile(file, mode) {
+      const reader = new FileReader();
+      reader.onload = (ev) => {
+        try {
+          const parsed = JSON.parse(ev.target.result);
+          if (mode === "auto") {
+            if (Array.isArray(parsed.stocks)) applyScreenerJson(parsed);
+            else if (parsed.watchlist || parsed.holdings || parsed.closedTrades) restoreJournalObj(parsed);
+            else showToast("인식할 수 없는 JSON 파일입니다.");
+          } else if (mode === "screener") {
+            applyScreenerJson(parsed);
+          } else if (mode === "journal") {
+            restoreJournalObj(parsed);
+          }
+        } catch (err) {
+          showToast("JSON 파싱 오류: 파일 형식을 확인해 주세요.");
+        }
+      };
+      reader.readAsText(file, "utf-8");
+    }
+
+    function exportJournalBackup() {
+      const payload = {
+        exportedAt: new Date().toISOString(),
+        watchlist,
+        holdings,
+        closedTrades
+      };
+      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `kstock_journal_backup_${TODAY_STR}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      showToast("💾 매매 일지 백업 파일이 다운로드되었습니다.");
+    }
+
+    function restoreJournalObj(parsed) {
+      if (Array.isArray(parsed.watchlist)) watchlist = parsed.watchlist;
+      if (Array.isArray(parsed.holdings)) holdings = parsed.holdings;
+      if (Array.isArray(parsed.closedTrades)) closedTrades = parsed.closedTrades;
+      saveState();
+      renderAll();
+      showToast("📥 매매 일지가 성공적으로 복원되었습니다.");
+    }
+
+    function resetToSampleScreener() {
+      screenerData = JSON.parse(JSON.stringify(SAMPLE_SCREENER_PAYLOAD));
+      saveState();
+      renderAll();
+      showToast("샘플 데이터 모드로 전환되었습니다.");
+    }
+
+    // 전역 드래그 앤 드롭 이벤트
+    let dragCounter = 0;
+    window.addEventListener("dragenter", (e) => {
+      e.preventDefault();
+      dragCounter++;
+      document.getElementById("dropOverlay").classList.remove("hidden");
+      document.getElementById("dropOverlay").classList.add("flex");
+    });
+    window.addEventListener("dragover", (e) => e.preventDefault());
+    window.addEventListener("dragleave", (e) => {
+      e.preventDefault();
+      dragCounter--;
+      if (dragCounter <= 0) {
+        dragCounter = 0;
+        document.getElementById("dropOverlay").classList.add("hidden");
+        document.getElementById("dropOverlay").classList.remove("flex");
+      }
+    });
+    window.addEventListener("drop", (e) => {
+      e.preventDefault();
+      dragCounter = 0;
+      document.getElementById("dropOverlay").classList.add("hidden");
+      document.getElementById("dropOverlay").classList.remove("flex");
+      const file = e.dataTransfer?.files?.[0];
+      if (file) readJsonFile(file, "auto");
+    });
+
+    // =========================================================
+    // 4. 유틸리티 & 포맷터
+    // =========================================================
+    function fmtWon(n) { return `${Math.round(n || 0).toLocaleString()}원`; }
+    function fmtSignedWon(n) { const r = Math.round(n || 0); return `${r > 0 ? "+" : ""}${r.toLocaleString()}원`; }
+    function fmtPct(n) { const v = Number(n || 0); return `${v > 0 ? "+" : ""}${v.toFixed(2)}%`; }
+    function colorCls(n) { return n > 0 ? "text-red-400" : n < 0 ? "text-blue-400" : "text-slate-300"; }
+    function aiBadgeCls(grade) {
+      if (grade === "강력관심") return "bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-500/30";
+      if (grade === "분할매수 고려") return "bg-amber-500/15 text-amber-300 ring-1 ring-amber-500/30";
+      return "bg-slate-700/60 text-slate-300 ring-1 ring-slate-600/50";
+    }
+    function calcDays(d1, d2) {
+      if (!d1 || !d2) return 1;
+      return Math.max(1, Math.round((new Date(d2) - new Date(d1)) / 86400000));
+    }
+    function showToast(msg) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.classList.remove("opacity-0", "translate-y-4");
+      el.classList.add("opacity-100", "translate-y-0");
+      clearTimeout(window.__toastTimer);
+      window.__toastTimer = setTimeout(() => {
+        el.classList.add("opacity-0", "translate-y-4");
+        el.classList.remove("opacity-100", "translate-y-0");
+      }, 2800);
+    }
+
+    function updateHeaderStatus() {
+      const pill = document.getElementById("dataStatusPill");
+      const resetBtn = document.getElementById("btnResetToSample");
+      if (screenerData && !screenerData.isSample) {
+        const timeText = screenerData.updated_at ? screenerData.updated_at : screenerData.date;
+        pill.textContent = `실제 데이터: ${timeText} (스캔 ${screenerData.total_scanned} / 성공 ${screenerData.success_count} / 에러 ${screenerData.error_count})`;
+        pill.className = "inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-300 ring-1 ring-emerald-500/30";
+        resetBtn.classList.remove("hidden");
+      } else {
+        pill.textContent = "샘플 데이터 모드";
+        pill.className = "inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2.5 py-0.5 text-[10px] font-semibold text-amber-300 ring-1 ring-amber-500/30";
+        resetBtn.classList.add("hidden");
+      }
+      document.getElementById("navBadgeScreener").textContent = screenerData?.stocks?.length || 0;
+      document.getElementById("navBadgeWatchlist").textContent = watchlist.length;
+      document.getElementById("navBadgePortfolio").textContent = holdings.length;
+      document.getElementById("navBadgeHistorical").textContent = closedTrades.length;
+    }
+
+    function switchPage(page) {
+      currentPage = page;
+      document.querySelectorAll(".page-section").forEach(el => el.classList.add("hidden"));
+      document.getElementById(`page-${page}`).classList.remove("hidden");
+      document.querySelectorAll(".nav-btn").forEach(btn => {
+        btn.className = "nav-btn flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-slate-400 transition hover:bg-slate-800 hover:text-white";
+      });
+      document.getElementById(`nav-${page}`).className = "nav-btn flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-bold text-white shadow-sm transition";
+
+      if (page === "screener") renderScreener();
+      if (page === "watchlist") renderWatchlist();
+      if (page === "portfolio") renderPortfolio();
+      if (page === "historical") renderHistorical();
+    }
+
+    function renderAll() {
+      updateHeaderStatus();
+      renderScreener();
+      renderWatchlist();
+      renderPortfolio();
+      renderHistorical();
+    }
+
+    // =========================================================
+    // 5. 페이지 1: 종목 스크리너 렌더링
+    // =========================================================
+    function renderScreener() {
+      const stocks = (screenerData?.stocks || []).map(s => ({
+        ...s,
+        _aiGrade: parseAiGrade(s["AI분석"]),
+        _conds: Array.isArray(s["통과조건"]) ? s["통과조건"] : [],
+        _fSum: s["수급상세"]?.foreign_sum ?? 0,
+        _oSum: s["수급상세"]?.organ_sum ?? 0
+      }));
+
+      const minVal = Number(document.getElementById("sliderValue").value);
+      const maxBb = Number(document.getElementById("sliderBb").value);
+      const maxRsi = Number(document.getElementById("sliderRsi").value);
+      const aiFilter = document.getElementById("aiGradeFilter").value;
+      const onlyGolden = document.getElementById("chkGolden").checked;
+      const kw = document.getElementById("searchInput").value.trim().toLowerCase();
+      document.getElementById("valValue").textContent = `${minVal.toLocaleString()}억`;
+      document.getElementById("valBb").textContent = `+${maxBb}%`;
+      document.getElementById("valRsi").textContent = maxRsi >= 100 ? "전체" : `${maxRsi}`;
+
+      // 기본 필터 적용 (조건 탭 카운트 계산용)
+      const base = stocks.filter(s => {
+        if (Number(s["거래대금(억)"] || 0) < minVal) return false;
+        if (Number(s["BB하단대비(%)"] || 0) > maxBb) return false;
+        if (Number(s["RSI"] || 0) > maxRsi) return false;
+        if (marketFilter !== "ALL" && s["시장"] !== marketFilter) return false;
+        if (aiFilter !== "ALL" && s._aiGrade !== aiFilter) return false;
+        if (onlyGolden && !s["골든크로스"]) return false;
+        if (kw && !String(s["종목명"]).toLowerCase().includes(kw) && !String(s["티커"]).includes(kw)) return false;
+        return true;
+      });
+
+      const c1List = base.filter(s => s._conds.includes("조건1"));
+      const c2List = base.filter(s => s._conds.includes("조건2"));
+      const bothList = base.filter(s => s._conds.includes("조건1") && s._conds.includes("조건2"));
+
+      document.getElementById("tabCntAll").textContent = base.length;
+      document.getElementById("tabCnt1").textContent = c1List.length;
+      document.getElementById("tabCnt2").textContent = c2List.length;
+      document.getElementById("tabCntBoth").textContent = bothList.length;
+
+      const list = condFilter === "조건1" ? c1List : condFilter === "조건2" ? c2List : condFilter === "BOTH" ? bothList : base;
+
+      // 상단 KPI
+      document.getElementById("kpiFiltered").textContent = list.length;
+      document.getElementById("kpiStrongAi").textContent = list.filter(s => s._aiGrade === "강력관심").length;
+      const avgRsi = list.length ? list.reduce((a, s) => a + Number(s["RSI"] || 0), 0) / list.length : 0;
+      document.getElementById("kpiAvgRsi").textContent = avgRsi.toFixed(1);
+      document.getElementById("kpiDoubleBuy").textContent = list.filter(s => s._fSum > 0 && s._oSum > 0).length;
+
+      const tbody = document.getElementById("stockTableBody");
+      const empty = document.getElementById("screenerEmpty");
+      if (!list.length) {
+        tbody.innerHTML = "";
+        empty.classList.remove("hidden");
+        return;
+      }
+      empty.classList.add("hidden");
+
+      tbody.innerHTML = list.map(s => {
+        const ticker = s["티커"];
+        const isWl = watchlist.some(w => w.ticker === ticker);
+        const chg = Number(s["등락률(%)"] || 0);
+        const doubleBuy = s._fSum > 0 && s._oSum > 0;
+        return `
+          <tr onclick="openDetailPanel('${ticker}')" class="group cursor-pointer transition hover:bg-slate-800/60">
+            <td class="px-3 py-3 text-center" onclick="event.stopPropagation()">
+              <button onclick="toggleWatchlistFromScreener('${ticker}')" class="rounded-lg border px-2 py-1 text-sm transition ${isWl ? 'border-amber-500/40 bg-amber-500/15 text-amber-300' : 'border-slate-700 bg-slate-950 text-slate-500 hover:text-white'}">
+                ${isWl ? '★' : '☆'}
+              </button>
+            </td>
+            <td class="px-3 py-3">
+              <div class="flex items-center gap-1.5">
+                <span class="font-bold text-white group-hover:text-indigo-300">${s["종목명"]}</span>
+                <span class="rounded px-1.5 py-0.5 text-[10px] font-bold ${s["시장"] === 'KOSPI' ? 'bg-blue-500/15 text-blue-300' : 'bg-fuchsia-500/15 text-fuchsia-300'}">${s["시장"]}</span>
+              </div>
+              <span class="font-mono text-[10px] text-slate-500">${ticker}</span>
+            </td>
+            <td class="num px-3 py-3 text-right font-mono">
+              <div class="font-bold text-white">${fmtWon(s["종가"])}</div>
+              <div class="text-[11px] font-semibold ${colorCls(chg)}">${fmtPct(chg)}</div>
+            </td>
+            <td class="num px-3 py-3 text-right font-mono text-slate-200">${Number(s["거래대금(억)"] || 0).toLocaleString()}억</td>
+            <td class="num px-3 py-3 text-right font-mono">
+              <span class="rounded bg-cyan-500/10 px-1.5 py-0.5 font-semibold text-cyan-300">${Number(s["BB하단대비(%)"] || 0) >= 0 ? '+' : ''}${Number(s["BB하단대비(%)"] || 0).toFixed(2)}%</span>
+            </td>
+            <td class="num px-3 py-3 text-right font-mono font-semibold ${Number(s["RSI"]) <= 35 ? 'text-violet-300' : 'text-slate-300'}">${Number(s["RSI"] || 0).toFixed(1)}</td>
+            <td class="num px-3 py-3 text-center font-mono">
+              <div class="text-[11px] text-slate-200">${Number(s["STOCH_K"] || 0).toFixed(1)} / ${Number(s["STOCH_D"] || 0).toFixed(1)}</div>
+              ${s["골든크로스"] ? '<span class="rounded bg-amber-500/20 px-1.5 text-[9px] font-bold text-amber-300">골든크로스</span>' : ''}
+            </td>
+            <td class="px-3 py-3 text-center">
+              <div class="flex flex-wrap justify-center gap-1">
+                ${s._conds.map(c => `<span class="rounded px-1.5 py-0.5 text-[10px] font-bold ${c === '조건1' ? 'bg-cyan-500/15 text-cyan-300' : 'bg-violet-500/15 text-violet-300'}">${c}</span>`).join("")}
+              </div>
+            </td>
+            <td class="num px-3 py-3 text-right font-mono text-[11px]">
+              <div class="${colorCls(s._fSum)}">외 ${s._fSum > 0 ? '+' : ''}${s._fSum.toLocaleString()}</div>
+              <div class="${colorCls(s._oSum)}">기 ${s._oSum > 0 ? '+' : ''}${s._oSum.toLocaleString()}</div>
+              ${doubleBuy ? '<span class="text-[9px] font-bold text-red-400">쌍끌이</span>' : ''}
+            </td>
+            <td class="px-4 py-3 text-center">
+              <span class="inline-block rounded-full px-2.5 py-0.5 text-[11px] font-bold ${aiBadgeCls(s._aiGrade)}">${s._aiGrade}</span>
+            </td>
+          </tr>
+        `;
+      }).join("");
+    }
+
+    function resetScreenerFilters() {
+      document.getElementById("sliderValue").value = 50;
+      document.getElementById("sliderBb").value = 15;
+      document.getElementById("sliderRsi").value = 100;
+      document.getElementById("aiGradeFilter").value = "ALL";
+      document.getElementById("chkGolden").checked = false;
+      document.getElementById("searchInput").value = "";
+      marketFilter = "ALL";
+      document.querySelectorAll(".market-btn").forEach(b => {
+        b.className = b.dataset.market === "ALL"
+          ? "market-btn rounded-lg bg-indigo-600 py-1.5 text-xs font-bold text-white"
+          : "market-btn rounded-lg py-1.5 text-xs font-medium text-slate-400 hover:text-white";
+      });
+      renderScreener();
+    }
+
+    function toggleWatchlistFromScreener(ticker) {
+      const idx = watchlist.findIndex(w => w.ticker === ticker);
+      const s = (screenerData?.stocks || []).find(x => x["티커"] === ticker);
+      if (idx >= 0) {
+        const removed = watchlist.splice(idx, 1)[0];
+        saveState();
+        renderScreener();
+        showToast(`${removed.name} 관심 종목에서 해제되었습니다.`);
+      } else if (s) {
+        const close = Number(s["종가"] || 0);
+        watchlist.unshift({
+          id: "wl-" + Date.now(),
+          ticker: s["티커"],
+          name: s["종목명"],
+          market: s["시장"] || "KOSPI",
+          currentPrice: close,
+          changePct: Number(s["등락률(%)"] || 0),
+          aiGrade: parseAiGrade(s["AI분석"]),
+          conds: s["통과조건"] || [],
+          addedDate: TODAY_STR,
+          tomorrowBuy: false,
+          maxEntry: Math.round(close * 1.03 / 100) * 100,
+          targetPrice: Math.round(close * 1.07 / 100) * 100,
+          stopPrice: Math.round(close * 0.96 / 100) * 100,
+          memo: ""
+        });
+        saveState();
+        renderScreener();
+        showToast(`⭐ ${s["종목명"]} 관심 종목에 추가되었습니다.`);
+      }
+    }
+
+    // =========================================================
+    // 6. 우측 상세 슬라이드 패널
+    // =========================================================
+    function openDetailPanel(ticker) {
+      const s = (screenerData?.stocks || []).find(x => x["티커"] === ticker);
+      if (!s) return;
+      const grade = parseAiGrade(s["AI분석"]);
+      const chg = Number(s["등락률(%)"] || 0);
+
+      document.getElementById("dpName").textContent = s["종목명"];
+      document.getElementById("dpTicker").textContent = ticker;
+      const mEl = document.getElementById("dpMarket");
+      mEl.textContent = s["시장"] || "KOSPI";
+      mEl.className = `rounded px-2 py-0.5 text-[10px] font-bold ${s["시장"] === 'KOSPI' ? 'bg-blue-500/20 text-blue-300' : 'bg-fuchsia-500/20 text-fuchsia-300'}`;
+
+      document.getElementById("dpLinkNaver").href = `https://finance.naver.com/item/main.naver?code=${ticker}`;
+      document.getElementById("dpLinkNews").href = `https://finance.naver.com/item/news.naver?code=${ticker}`;
+
+      document.getElementById("dpPrice").textContent = fmtWon(s["종가"]);
+      const cEl = document.getElementById("dpChange");
+      cEl.textContent = fmtPct(chg);
+      cEl.className = `num font-mono text-[10px] font-semibold ${colorCls(chg)}`;
+      document.getElementById("dpBbDiff").textContent = `${Number(s["BB하단대비(%)"] || 0) >= 0 ? '+' : ''}${Number(s["BB하단대비(%)"] || 0).toFixed(2)}%`;
+      document.getElementById("dpRsi").textContent = Number(s["RSI"] || 0).toFixed(1);
+      document.getElementById("dpStoch").textContent = `${Number(s["STOCH_K"] || 0).toFixed(1)} / ${Number(s["STOCH_D"] || 0).toFixed(1)}`;
+      document.getElementById("dpForeignRatio").textContent = s["수급상세"]?.foreign_ratio || "N/A";
+
+      const aiBadge = document.getElementById("dpAiBadge");
+      aiBadge.textContent = grade;
+      aiBadge.className = `rounded-full px-2.5 py-0.5 text-xs font-bold ${aiBadgeCls(grade)}`;
+      document.getElementById("dpAiText").textContent = s["AI분석"] || "AI 분석 내용이 없습니다.";
+      document.getElementById("dpSupplySummary").textContent = s["수급요약"] || "수급 요약 정보 없음";
+
+      const isWl = watchlist.some(w => w.ticker === ticker);
+      const wBtn = document.getElementById("dpBtnWatch");
+      wBtn.textContent = isWl ? "★ 관심 해제" : "☆ 관심 추가";
+      wBtn.onclick = () => {
+        toggleWatchlistFromScreener(ticker);
+        const nowWl = watchlist.some(w => w.ticker === ticker);
+        wBtn.textContent = nowWl ? "★ 관심 해제" : "☆ 관심 추가";
+      };
+
+      document.getElementById("dpBtnBuy").onclick = () => {
+        closeDetailPanel();
+        const conds = s["통과조건"] || [];
+        const condTag = conds.length >= 2 ? "조건1+조건2" : (conds[0] || "수동진입");
+        openBuyModal({ ticker, name: s["종목명"], price: s["종가"], condTag, aiTag: grade });
+      };
+
+      document.getElementById("detailOverlay").classList.remove("hidden");
+      const panel = document.getElementById("detailPanel");
+      panel.classList.remove("panel-exit");
+      panel.classList.add("panel-enter");
+
+      // 5일 수급 차트
+      if (flowChartInst) flowChartInst.destroy();
+      const f5 = s["수급상세"]?.foreign_5d || [0, 0, 0, 0, 0];
+      const o5 = s["수급상세"]?.organ_5d || [0, 0, 0, 0, 0];
+      const labels = f5.map((_, i) => i === f5.length - 1 ? "최근일" : `D-${f5.length - 1 - i}`);
+
+      flowChartInst = new Chart(document.getElementById("flowChart"), {
+        type: "bar",
+        data: {
+          labels,
+          datasets: [
+            { label: "외국인", data: f5, backgroundColor: f5.map(v => v >= 0 ? "rgba(239,68,68,0.85)" : "rgba(59,130,246,0.85)"), borderRadius: 4 },
+            { label: "기관", data: o5, backgroundColor: o5.map(v => v >= 0 ? "rgba(251,146,60,0.85)" : "rgba(56,189,248,0.75)"), borderRadius: 4 }
+          ]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          plugins: { legend: { labels: { color: "#cbd5e1", font: { size: 11 } } } },
+          scales: {
+            x: { grid: { display: false }, ticks: { color: "#94a3b8", font: { size: 10 } } },
+            y: { grid: { color: "rgba(148,163,184,0.1)" }, ticks: { color: "#94a3b8", font: { size: 10 } } }
+          }
+        }
+      });
+    }
+
+    function closeDetailPanel() {
+      document.getElementById("detailOverlay").classList.add("hidden");
+      const panel = document.getElementById("detailPanel");
+      panel.classList.remove("panel-enter");
+      panel.classList.add("panel-exit");
+    }
+
+    // =========================================================
+    // 7. 페이지 2: ⭐ 관심 종목 (리스트형 + 내일 시초가)
+    // =========================================================
+    function setWatchlistFilter(mode) {
+      wlFilter = mode;
+      const allBtn = document.getElementById("wlFilterAll");
+      const tomBtn = document.getElementById("wlFilterTomorrow");
+      if (mode === "ALL") {
+        allBtn.className = "rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-bold text-white";
+        tomBtn.className = "rounded-lg px-3 py-1.5 text-xs font-medium text-slate-400 hover:text-white";
+      } else {
+        tomBtn.className = "rounded-lg bg-red-600 px-3 py-1.5 text-xs font-bold text-white";
+        allBtn.className = "rounded-lg px-3 py-1.5 text-xs font-medium text-slate-400 hover:text-white";
+      }
+      renderWatchlist();
+    }
+
+    function toggleTomorrowBuy(id) {
+      const item = watchlist.find(w => w.id === id);
+      if (!item) return;
+      item.tomorrowBuy = !item.tomorrowBuy;
+      saveState();
+      renderWatchlist();
+      showToast(item.tomorrowBuy ? `🔥 ${item.name} → 내일 시초가 매수 예정 지정` : `${item.name} 내일 시초가 예정 해제`);
+    }
+
+    function renderWatchlist() {
+      const sortBy = document.getElementById("wlSortSelect").value;
+      document.getElementById("wlCntAll").textContent = watchlist.length;
+      document.getElementById("wlCntTomorrow").textContent = watchlist.filter(w => w.tomorrowBuy).length;
+
+      let list = watchlist.filter(w => wlFilter === "ALL" || w.tomorrowBuy);
+      if (sortBy === "date_desc") list.sort((a, b) => (b.addedDate || "").localeCompare(a.addedDate || ""));
+      else if (sortBy === "date_asc") list.sort((a, b) => (a.addedDate || "").localeCompare(b.addedDate || ""));
+      else if (sortBy === "change_desc") list.sort((a, b) => (b.changePct || 0) - (a.changePct || 0));
+
+      const tbody = document.getElementById("watchlistTableBody");
+      const empty = document.getElementById("watchlistEmpty");
+      if (!list.length) {
+        tbody.innerHTML = "";
+        empty.classList.remove("hidden");
+        return;
+      }
+      empty.classList.add("hidden");
+
+      tbody.innerHTML = list.map(w => `
+        <tr class="transition hover:bg-slate-800/60 ${w.tomorrowBuy ? 'bg-red-950/15' : ''}">
+          <td class="px-4 py-3.5 text-center">
+            <button onclick="toggleTomorrowBuy('${w.id}')" class="rounded-lg px-2.5 py-1 text-[11px] font-bold transition ${w.tomorrowBuy ? 'bg-red-500/20 text-red-400 ring-1 ring-red-500/40' : 'border border-slate-700 bg-slate-950 text-slate-500 hover:text-slate-200'}">
+              ${w.tomorrowBuy ? '🔥 시초가' : '대기'}
+            </button>
+          </td>
+          <td class="num px-3 py-3.5 font-mono text-[11px] text-slate-300">${w.addedDate || TODAY_STR}</td>
+          <td class="px-3 py-3.5">
+            <div class="font-bold text-white">${w.name}</div>
+            <span class="font-mono text-[10px] text-slate-500">${w.ticker} · ${w.market || 'KOSPI'}</span>
+          </td>
+          <td class="num px-3 py-3.5 text-right font-mono">
+            <div class="font-bold text-white">${fmtWon(w.currentPrice)}</div>
+            <div class="text-[11px] font-semibold ${colorCls(w.changePct)}">${fmtPct(w.changePct)}</div>
+          </td>
+          <td class="px-3 py-3.5">
+            <span class="inline-block rounded-full px-2 py-0.5 text-[10px] font-bold ${aiBadgeCls(w.aiGrade || '미분석')}">${w.aiGrade || '미분석'}</span>
+            <div class="mt-1 flex gap-1">
+              ${(w.conds || []).map(c => `<span class="rounded bg-slate-800 px-1.5 py-0.5 text-[9px] text-slate-300">${c}</span>`).join("")}
+            </div>
+          </td>
+          <td class="num px-3 py-3.5 text-right font-mono font-bold text-amber-300">
+            ${w.maxEntry ? fmtWon(w.maxEntry) : '<span class="text-slate-600">-</span>'}
+          </td>
+          <td class="num px-3 py-3.5 text-right font-mono text-[11px]">
+            <div class="text-red-400">목표 ${w.targetPrice ? fmtWon(w.targetPrice) : '-'}</div>
+            <div class="text-blue-400">손절 ${w.stopPrice ? fmtWon(w.stopPrice) : '-'}</div>
+          </td>
+          <td class="max-w-[200px] truncate px-3 py-3.5 text-slate-300" title="${w.memo || ''}">
+            <button onclick="openWatchlistModal('${w.id}')" class="hover:text-white hover:underline">${w.memo || '<span class="text-slate-600">계획/메모 편집</span>'}</button>
+          </td>
+          <td class="px-4 py-3.5 text-center whitespace-nowrap">
+            <div class="inline-flex gap-1.5">
+              <button onclick="openBuyModal({ticker:'${w.ticker}', name:'${w.name}', price:${w.currentPrice}, condTag:'${(w.conds||[]).length>=2?'조건1+조건2':(w.conds?.[0]||'수동진입')}', aiTag:'${w.aiGrade||'미분석'}', targetPrice:${w.targetPrice||0}, stopPrice:${w.stopPrice||0}})" class="rounded-lg bg-red-600 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-red-500">매수 체결</button>
+              <button onclick="openWatchlistModal('${w.id}')" class="rounded-lg border border-slate-700 px-2 py-1.5 text-[11px] text-slate-300 hover:bg-slate-800">수정</button>
+              <button onclick="removeWatchlist('${w.id}')" class="rounded-lg border border-slate-700 px-2 py-1.5 text-[11px] text-slate-400 hover:text-red-400">삭제</button>
+            </div>
+          </td>
+        </tr>
+      `).join("");
+    }
+
+    function openWatchlistModal(editId = null) {
+      if (editId) {
+        const w = watchlist.find(x => x.id === editId);
+        document.getElementById("wlEditId").value = w.id;
+        document.getElementById("wlName").value = w.name;
+        document.getElementById("wlTicker").value = w.ticker;
+        document.getElementById("wlPrice").value = w.currentPrice;
+        document.getElementById("wlAddedDate").value = w.addedDate || TODAY_STR;
+        document.getElementById("wlMaxEntry").value = w.maxEntry || "";
+        document.getElementById("wlTargetPrice").value = w.targetPrice || "";
+        document.getElementById("wlStopPrice").value = w.stopPrice || "";
+        document.getElementById("wlMemo").value = w.memo || "";
+        document.getElementById("wlTomorrow").checked = !!w.tomorrowBuy;
+      } else {
+        document.getElementById("watchlistForm").reset();
+        document.getElementById("wlEditId").value = "";
+        document.getElementById("wlAddedDate").value = TODAY_STR;
+      }
+      openModal("watchlistModal");
+    }
+
+    document.getElementById("watchlistForm").addEventListener("submit", (e) => {
+      e.preventDefault();
+      const editId = document.getElementById("wlEditId").value;
+      const existing = editId ? watchlist.find(w => w.id === editId) : null;
+      const payload = {
+        id: editId || "wl-" + Date.now(),
+        name: document.getElementById("wlName").value.trim(),
+        ticker: document.getElementById("wlTicker").value.trim(),
+        market: existing?.market || "KOSPI",
+        currentPrice: Number(document.getElementById("wlPrice").value),
+        changePct: existing?.changePct || 0,
+        aiGrade: existing?.aiGrade || "미분석",
+        conds: existing?.conds || [],
+        addedDate: document.getElementById("wlAddedDate").value || TODAY_STR,
+        maxEntry: Number(document.getElementById("wlMaxEntry").value) || 0,
+        targetPrice: Number(document.getElementById("wlTargetPrice").value) || 0,
+        stopPrice: Number(document.getElementById("wlStopPrice").value) || 0,
+        memo: document.getElementById("wlMemo").value.trim(),
+        tomorrowBuy: document.getElementById("wlTomorrow").checked
+      };
+      if (editId) {
+        const idx = watchlist.findIndex(w => w.id === editId);
+        if (idx >= 0) watchlist[idx] = payload;
+      } else {
+        watchlist.unshift(payload);
+      }
+      saveState();
+      closeModal("watchlistModal");
+      renderWatchlist();
+      showToast(`${payload.name} 관심 종목이 저장되었습니다.`);
+    });
+
+    function removeWatchlist(id) {
+      watchlist = watchlist.filter(w => w.id !== id);
+      saveState();
+      renderWatchlist();
+      showToast("관심 종목에서 삭제되었습니다.");
+    }
+
+    // =========================================================
+    // 8. 페이지 3: 💼 매매 / 수익률 (보유 종목 + 인라인 현재가 수정)
+    // =========================================================
+    function updateHoldingPrice(id, newVal) {
+      const h = holdings.find(x => x.id === id);
+      const price = Number(newVal);
+      if (!h || isNaN(price) || price <= 0) return;
+      h.currentPrice = price;
+      saveState();
+      renderPortfolio();
+    }
+
+    function renderPortfolio() {
+      let totalCost = 0, totalEval = 0;
+      const rows = holdings.map(h => {
+        const cur = Number(h.currentPrice || h.buyPrice);
+        const cost = h.buyPrice * h.qty;
+        const evalAmt = cur * h.qty;
+        const profit = evalAmt - cost;
+        const pct = cost > 0 ? (profit / cost) * 100 : 0;
+        totalCost += cost;
+        totalEval += evalAmt;
+        return { ...h, cur, cost, evalAmt, profit, pct };
+      });
+
+      const totalProfit = totalEval - totalCost;
+      const totalPct = totalCost > 0 ? (totalProfit / totalCost) * 100 : 0;
+
+      document.getElementById("pfKpiEval").textContent = fmtWon(totalEval);
+      document.getElementById("pfKpiCost").textContent = fmtWon(totalCost);
+      const uEl = document.getElementById("pfKpiUnrealized");
+      uEl.textContent = fmtSignedWon(totalProfit);
+      uEl.className = `num mt-2 font-mono text-xl font-bold sm:text-2xl ${colorCls(totalProfit)}`;
+      const uPctEl = document.getElementById("pfKpiUnrealizedPct");
+      uPctEl.textContent = fmtPct(totalPct);
+      uPctEl.className = `num mt-0.5 font-mono text-xs font-bold ${colorCls(totalPct)}`;
+      document.getElementById("pfKpiCount").textContent = rows.length;
+
+      const tbody = document.getElementById("holdingsTableBody");
+      const empty = document.getElementById("holdingsEmpty");
+      if (!rows.length) {
+        tbody.innerHTML = "";
+        empty.classList.remove("hidden");
+      } else {
+        empty.classList.add("hidden");
+        tbody.innerHTML = rows.map(h => {
+          let statusBadge = '<span class="text-slate-500">-</span>';
+          if (h.targetPrice && h.cur >= h.targetPrice) statusBadge = '<span class="rounded bg-red-500/20 px-2 py-0.5 text-[10px] font-bold text-red-400">🎯 목표가 도달</span>';
+          else if (h.stopPrice && h.cur <= h.stopPrice) statusBadge = '<span class="rounded bg-blue-500/20 px-2 py-0.5 text-[10px] font-bold text-blue-400">⚠️ 손절가 이탈</span>';
+          else if (h.targetPrice || h.stopPrice) statusBadge = `<span class="text-[10px] text-slate-400">목표 ${h.targetPrice ? h.targetPrice.toLocaleString() : '-'} / 손절 ${h.stopPrice ? h.stopPrice.toLocaleString() : '-'}</span>`;
+
+          return `
+            <tr class="hover:bg-slate-800/60">
+              <td class="px-4 py-3.5">
+                <div class="font-bold text-white">${h.name}</div>
+                <div class="font-mono text-[10px] text-slate-500">${h.ticker}</div>
+              </td>
+              <td class="num px-3 py-3.5 font-mono text-[11px] font-bold text-indigo-300">${h.buyDate}</td>
+              <td class="px-3 py-3.5">
+                <div class="flex flex-wrap gap-1">
+                  <span class="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-cyan-300">${h.condTag || '수동진입'}</span>
+                  <span class="rounded-full px-1.5 py-0.5 text-[10px] font-bold ${aiBadgeCls(h.aiTag || '미분석')}">${h.aiTag || '미분석'}</span>
+                </div>
+              </td>
+              <td class="num px-3 py-3.5 text-right font-mono text-slate-300">${fmtWon(h.buyPrice)}</td>
+              <td class="px-3 py-3.5 text-right">
+                <input type="number" value="${h.cur}" onchange="updateHoldingPrice('${h.id}', this.value)" class="num w-24 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-right font-mono text-xs font-bold text-white focus:border-indigo-500 focus:outline-none" />
+              </td>
+              <td class="num px-3 py-3.5 text-right font-mono text-slate-200">${h.qty.toLocaleString()}주</td>
+              <td class="num px-3 py-3.5 text-right font-mono">
+                <div class="font-bold ${colorCls(h.profit)}">${fmtSignedWon(h.profit)}</div>
+                <div class="text-[11px] font-bold ${colorCls(h.pct)}">${fmtPct(h.pct)}</div>
+              </td>
+              <td class="px-3 py-3.5 text-center">${statusBadge}</td>
+              <td class="px-4 py-3.5 text-center whitespace-nowrap">
+                <div class="inline-flex gap-1.5">
+                  <button onclick="openSellModal('${h.id}')" class="rounded-lg bg-blue-600/20 px-2.5 py-1.5 text-[11px] font-bold text-blue-400 hover:bg-blue-600 hover:text-white">매도 처리</button>
+                  <button onclick="deleteHolding('${h.id}')" class="rounded-lg border border-slate-700 px-2 py-1.5 text-[11px] text-slate-400 hover:text-red-400">삭제</button>
+                </div>
+              </td>
+            </tr>
+          `;
+        }).join("");
+      }
+
+      if (pfDonutInst) pfDonutInst.destroy();
+      if (pfReturnInst) pfReturnInst.destroy();
+      const palette = ["#6366f1", "#22d3ee", "#a78bfa", "#f59e0b", "#10b981", "#ec4899"];
+
+      pfDonutInst = new Chart(document.getElementById("pfDonutChart"), {
+        type: "doughnut",
+        data: {
+          labels: rows.length ? rows.map(h => h.name) : ["보유 없음"],
+          datasets: [{
+            data: rows.length ? rows.map(h => h.evalAmt) : [1],
+            backgroundColor: rows.length ? rows.map((_, i) => palette[i % palette.length]) : ["#334155"],
+            borderColor: "#0f172a", borderWidth: 2
+          }]
+        },
+        options: { responsive: true, maintainAspectRatio: false, cutout: "62%", plugins: { legend: { position: "right", labels: { color: "#cbd5e1", font: { size: 11 } } } } }
+      });
+
+      pfReturnInst = new Chart(document.getElementById("pfReturnChart"), {
+        type: "bar",
+        data: {
+          labels: rows.map(h => h.name),
+          datasets: [{
+            label: "수익률(%)",
+            data: rows.map(h => Number(h.pct.toFixed(2))),
+            backgroundColor: rows.map(h => h.pct >= 0 ? "rgba(239,68,68,0.85)" : "rgba(59,130,246,0.85)"),
+            borderRadius: 6
+          }]
+        },
+        options: {
+          responsive: true, maintainAspectRatio: false,
+          plugins: { legend: { display: false } },
+          scales: {
+            x: { grid: { display: false }, ticks: { color: "#cbd5e1", font: { size: 11 } } },
+            y: { grid: { color: "rgba(148,163,184,0.1)" }, ticks: { color: "#94a3b8", callback: v => v + "%" } }
+          }
+        }
+      });
+    }
+
+    function openBuyModal(prefill = null) {
+      document.getElementById("buyForm").reset();
+      document.getElementById("buyDate").value = TODAY_STR;
+      if (prefill) {
+        document.getElementById("buyName").value = prefill.name || "";
+        document.getElementById("buyTicker").value = prefill.ticker || "";
+        document.getElementById("buyPrice").value = prefill.price || "";
+        if (prefill.condTag) document.getElementById("buyCondTag").value = prefill.condTag;
+        if (prefill.aiTag) document.getElementById("buyAiTag").value = prefill.aiTag;
+        if (prefill.targetPrice) document.getElementById("buyTargetPrice").value = prefill.targetPrice;
+        if (prefill.stopPrice) document.getElementById("buyStopPrice").value = prefill.stopPrice;
+      }
+      openModal("buyModal");
+    }
+
+    document.getElementById("buyForm").addEventListener("submit", (e) => {
+      e.preventDefault();
+      const buyPrice = Number(document.getElementById("buyPrice").value);
+      const item = {
+        id: "h-" + Date.now(),
+        name: document.getElementById("buyName").value.trim(),
+        ticker: document.getElementById("buyTicker").value.trim(),
+        buyDate: document.getElementById("buyDate").value || TODAY_STR,
+        buyPrice,
+        currentPrice: buyPrice,
+        qty: Number(document.getElementById("buyQty").value),
+        condTag: document.getElementById("buyCondTag").value,
+        aiTag: document.getElementById("buyAiTag").value,
+        targetPrice: Number(document.getElementById("buyTargetPrice").value) || 0,
+        stopPrice: Number(document.getElementById("buyStopPrice").value) || 0,
+        memo: document.getElementById("buyMemo").value.trim()
+      };
+      holdings.unshift(item);
+      saveState();
+      closeModal("buyModal");
+      if (currentPage === "portfolio") renderPortfolio();
+      showToast(`🛒 ${item.name} ${item.qty}주 매수 기록이 추가되었습니다.`);
+    });
+
+    function deleteHolding(id) {
+      holdings = holdings.filter(h => h.id !== id);
+      saveState();
+      renderPortfolio();
+      showToast("보유 종목이 삭제되었습니다.");
+    }
+
+    let activeSellHolding = null;
+    function openSellModal(id) {
+      const h = holdings.find(x => x.id === id);
+      if (!h) return;
+      activeSellHolding = h;
+      document.getElementById("sellHoldingId").value = h.id;
+      document.getElementById("sellStockInfo").textContent = `${h.name} (${h.ticker})`;
+      document.getElementById("sellStockSub").textContent = `매수일: ${h.buyDate} · 보유: ${h.qty}주 · 매수가: ${fmtWon(h.buyPrice)}`;
+      document.getElementById("sellDate").value = TODAY_STR;
+      document.getElementById("sellPrice").value = h.currentPrice || h.buyPrice;
+      document.getElementById("sellQty").value = h.qty;
+      document.getElementById("sellQty").max = h.qty;
+      document.getElementById("sellMemo").value = "";
+      updateSellPreview();
+      openModal("sellModal");
+    }
+
+    function updateSellPreview() {
+      if (!activeSellHolding) return;
+      const sp = Number(document.getElementById("sellPrice").value) || 0;
+      const sq = Number(document.getElementById("sellQty").value) || 0;
+      const pnl = (sp - activeSellHolding.buyPrice) * sq;
+      const pct = activeSellHolding.buyPrice > 0 ? ((sp - activeSellHolding.buyPrice) / activeSellHolding.buyPrice) * 100 : 0;
+      const pEl = document.getElementById("sellPreviewPnl");
+      const pctEl = document.getElementById("sellPreviewPct");
+      pEl.textContent = fmtSignedWon(pnl);
+      pEl.className = `font-bold ${colorCls(pnl)}`;
+      pctEl.textContent = `(${fmtPct(pct)})`;
+      pctEl.className = `ml-1.5 font-bold ${colorCls(pct)}`;
+    }
+
+    document.getElementById("sellForm").addEventListener("submit", (e) => {
+      e.preventDefault();
+      const id = document.getElementById("sellHoldingId").value;
+      const idx = holdings.findIndex(x => x.id === id);
+      if (idx < 0) return;
+      const h = holdings[idx];
+      const sellQty = Math.min(h.qty, Number(document.getElementById("sellQty").value));
+      const sellPrice = Number(document.getElementById("sellPrice").value);
+
+      closedTrades.unshift({
+        id: "c-" + Date.now(),
+        ticker: h.ticker,
+        name: h.name,
+        buyDate: h.buyDate,
+        sellDate: document.getElementById("sellDate").value || TODAY_STR,
+        buyPrice: h.buyPrice,
+        sellPrice,
+        qty: sellQty,
+        condTag: h.condTag || "수동진입",
+        aiTag: h.aiTag || "미분석",
+        sellReason: document.getElementById("sellReason").value,
+        memo: document.getElementById("sellMemo").value.trim()
+      });
+
+      if (sellQty >= h.qty) holdings.splice(idx, 1);
+      else h.qty -= sellQty;
+
+      saveState();
+      closeModal("sellModal");
+      renderPortfolio();
+      showToast(`${h.name} 매도 완료 → My Historical Return에 기록되었습니다.`);
+    });
+
+    // =========================================================
+    // 9. 페이지 4: 📈 My Historical Return (전략별 승률 검증 포함)
+    // =========================================================
+    function setHistViewMode(mode) {
+      histViewMode = mode;
+      document.getElementById("histModeGrouped").className = mode === "grouped"
+        ? "rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-bold text-white"
+        : "rounded-lg px-3 py-1.5 text-xs font-medium text-slate-400 hover:text-white";
+      document.getElementById("histModeIndividual").className = mode === "individual"
+        ? "rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-bold text-white"
+        : "rounded-lg px-3 py-1.5 text-xs font-medium text-slate-400 hover:text-white";
+      renderHistorical();
+    }
+
+    function calcStrategyStat(trades) {
+      if (!trades.length) return "기록 없음";
+      const wins = trades.filter(t => t.pnl > 0).length;
+      const wr = (wins / trades.length) * 100;
+      const avg = trades.reduce((a, t) => a + t.pct, 0) / trades.length;
+      return `승률 ${wr.toFixed(0)}% · 평균 ${fmtPct(avg)} (${trades.length}건)`;
+    }
+
+    function renderHistorical() {
+      const enriched = closedTrades.map(c => {
+        const buyAmt = c.buyPrice * c.qty;
+        const sellAmt = c.sellPrice * c.qty;
+        const pnl = sellAmt - buyAmt;
+        const pct = buyAmt > 0 ? (pnl / buyAmt) * 100 : 0;
+        return { ...c, buyAmt, sellAmt, pnl, pct, days: calcDays(c.buyDate, c.sellDate) };
+      });
+
+      const totalPnl = enriched.reduce((a, c) => a + c.pnl, 0);
+      const avgPct = enriched.length ? enriched.reduce((a, c) => a + c.pct, 0) / enriched.length : 0;
+      const wins = enriched.filter(c => c.pnl > 0).length;
+      const losses = enriched.length - wins;
+      const winRate = enriched.length ? (wins / enriched.length) * 100 : 0;
+
+      // 종목별 합산
+      const groupMap = {};
+      enriched.forEach(c => {
+        if (!groupMap[c.ticker]) {
+          groupMap[c.ticker] = { ticker: c.ticker, name: c.name, count: 0, wins: 0, totalBuy: 0, totalSell: 0, totalPnl: 0, lastSell: c.sellDate };
+        }
+        const g = groupMap[c.ticker];
+        g.count++;
+        if (c.pnl > 0) g.wins++;
+        g.totalBuy += c.buyAmt;
+        g.totalSell += c.sellAmt;
+        g.totalPnl += c.pnl;
+        if (c.sellDate > g.lastSell) g.lastSell = c.sellDate;
+      });
+      const grouped = Object.values(groupMap).map(g => ({
+        ...g,
+        winRate: (g.wins / g.count) * 100,
+        totalPct: g.totalBuy > 0 ? (g.totalPnl / g.totalBuy) * 100 : 0
+      }));
+      const best = grouped.length ? [...grouped].sort((a, b) => b.totalPct - a.totalPct)[0] : null;
+
+      // KPI 반영
+      const pnlEl = document.getElementById("histKpiTotalPnl");
+      pnlEl.textContent = fmtSignedWon(totalPnl);
+      pnlEl.className = `num mt-2 font-mono text-xl font-bold sm:text-2xl ${colorCls(totalPnl)}`;
+      const avgEl = document.getElementById("histKpiAvgPct");
+      avgEl.textContent = fmtPct(avgPct);
+      avgEl.className = `num mt-2 font-mono text-xl font-bold sm:text-2xl ${colorCls(avgPct)}`;
+      document.getElementById("histKpiWinRate").textContent = `${winRate.toFixed(1)}%`;
+      document.getElementById("histKpiWinLoss").textContent = `익절 ${wins}건 / 손절 ${losses}건`;
+      document.getElementById("histKpiBestName").textContent = best ? best.name : "-";
+      const bestPctEl = document.getElementById("histKpiBestPct");
+      bestPctEl.textContent = best ? `${fmtPct(best.totalPct)} (${fmtSignedWon(best.totalPnl)})` : "-";
+      bestPctEl.className = `num mt-0.5 font-mono text-xs font-bold ${best ? colorCls(best.totalPct) : 'text-slate-400'}`;
+
+      // 전략별 승률 미니 바
+      document.querySelector("#stratCond1 span:last-child").textContent = calcStrategyStat(enriched.filter(c => (c.condTag || "").includes("조건1")));
+      document.querySelector("#stratCond2 span:last-child").textContent = calcStrategyStat(enriched.filter(c => (c.condTag || "").includes("조건2")));
+      document.querySelector("#stratAiStrong span:last-child").textContent = calcStrategyStat(enriched.filter(c => c.aiTag === "강력관심"));
+      document.querySelector("#stratAiSplit span:last-child").textContent = calcStrategyStat(enriched.filter(c => c.aiTag === "분할매수 고려"));
+
+      // 차트 2종
+      if (histStockChartInst) histStockChartInst.destroy();
+      const sortedG = [...grouped].sort((a, b) => b.totalPct - a.totalPct);
+      histStockChartInst = new Chart(document.getElementById("histStockReturnChart"), {
+        type: "bar",
+        data: {
+          labels: sortedG.map(g => g.name),
+          datasets: [{
+            label: "실현 수익률(%)",
+            data: sortedG.map(g => Number(g.totalPct.toFixed(2))),
+            backgroundColor: sortedG.map(g => g.totalPct >= 0 ? "rgba(239,68,68,0.85)" : "rgba(59,130,246,0.85)"),
+            borderRadius: 6
+          }]
+        },
+        options: {
+          responsive: true, maintainAspectRatio: false,
+          plugins: { legend: { display: false } },
+          scales: {
+            x: { grid: { display: false }, ticks: { color: "#cbd5e1", font: { size: 11 } } },
+            y: { grid: { color: "rgba(148,163,184,0.1)" }, ticks: { color: "#94a3b8", callback: v => v + "%" } }
+          }
+        }
+      });
+
+      if (histCumChartInst) histCumChartInst.destroy();
+      const byDate = [...enriched].sort((a, b) => a.sellDate.localeCompare(b.sellDate));
+      let run = 0;
+      const cumVals = byDate.map(c => { run += c.pnl; return run; });
+      const lineC = run >= 0 ? "#ef4444" : "#3b82f6";
+      histCumChartInst = new Chart(document.getElementById("histCumPnlChart"), {
+        type: "line",
+        data: {
+          labels: byDate.map(c => `${c.sellDate.slice(5)} ${c.name.slice(0, 4)}`),
+          datasets: [{
+            label: "누적 실현손익",
+            data: cumVals,
+            borderColor: lineC,
+            backgroundColor: run >= 0 ? "rgba(239,68,68,0.15)" : "rgba(59,130,246,0.15)",
+            borderWidth: 2.5, fill: true, tension: 0.3, pointRadius: 4, pointBackgroundColor: lineC
+          }]
+        },
+        options: {
+          responsive: true, maintainAspectRatio: false,
+          plugins: { legend: { display: false } },
+          scales: {
+            x: { grid: { display: false }, ticks: { color: "#94a3b8", font: { size: 10 } } },
+            y: { grid: { color: "rgba(148,163,184,0.1)" }, ticks: { color: "#94a3b8", callback: v => (v / 10000).toFixed(0) + "만" } }
+          }
+        }
+      });
+
+      // 테이블 렌더링
+      const rf = document.getElementById("histResultFilter").value;
+      const kw = document.getElementById("histSearchInput").value.trim().toLowerCase();
+      const thead = document.getElementById("histTableHead");
+      const tbody = document.getElementById("histTableBody");
+      const empty = document.getElementById("histEmpty");
+
+      if (histViewMode === "grouped") {
+        const list = grouped.filter(g => {
+          if (rf === "WIN" && g.totalPnl <= 0) return false;
+          if (rf === "LOSS" && g.totalPnl >= 0) return false;
+          if (kw && !g.name.toLowerCase().includes(kw) && !g.ticker.includes(kw)) return false;
+          return true;
+        }).sort((a, b) => b.totalPct - a.totalPct);
+
+        thead.innerHTML = `<tr>
+          <th class="px-4 py-3.5">종목명 / 티커</th>
+          <th class="px-3 py-3.5 text-center">매매 횟수</th>
+          <th class="px-3 py-3.5 text-center">승률</th>
+          <th class="px-3 py-3.5 text-right">총 매입금액</th>
+          <th class="px-3 py-3.5 text-right">총 매도금액</th>
+          <th class="px-3 py-3.5 text-right">누적 실현손익</th>
+          <th class="px-3 py-3.5 text-right">총 수익률</th>
+          <th class="px-4 py-3.5 text-right">최근 매도일</th>
+        </tr>`;
+
+        if (!list.length) { tbody.innerHTML = ""; empty.classList.remove("hidden"); return; }
+        empty.classList.add("hidden");
+        tbody.innerHTML = list.map(g => `
+          <tr class="hover:bg-slate-800/60">
+            <td class="px-4 py-3.5"><div class="font-bold text-white">${g.name}</div><div class="font-mono text-[10px] text-slate-500">${g.ticker}</div></td>
+            <td class="num px-3 py-3.5 text-center font-mono text-slate-200">${g.count}회</td>
+            <td class="num px-3 py-3.5 text-center font-mono font-bold ${g.winRate >= 50 ? 'text-red-400' : 'text-blue-400'}">${g.winRate.toFixed(0)}%</td>
+            <td class="num px-3 py-3.5 text-right font-mono text-slate-300">${fmtWon(g.totalBuy)}</td>
+            <td class="num px-3 py-3.5 text-right font-mono text-white">${fmtWon(g.totalSell)}</td>
+            <td class="num px-3 py-3.5 text-right font-mono font-bold ${colorCls(g.totalPnl)}">${fmtSignedWon(g.totalPnl)}</td>
+            <td class="num px-3 py-3.5 text-right font-mono font-bold ${colorCls(g.totalPct)}">${fmtPct(g.totalPct)}</td>
+            <td class="num px-4 py-3.5 text-right font-mono text-[11px] text-slate-400">${g.lastSell}</td>
+          </tr>
+        `).join("");
+      } else {
+        const list = enriched.filter(c => {
+          if (rf === "WIN" && c.pnl <= 0) return false;
+          if (rf === "LOSS" && c.pnl >= 0) return false;
+          if (kw && !c.name.toLowerCase().includes(kw) && !c.ticker.includes(kw)) return false;
+          return true;
+        }).sort((a, b) => b.sellDate.localeCompare(a.sellDate));
+
+        thead.innerHTML = `<tr>
+          <th class="px-4 py-3.5">종목명 / 티커</th>
+          <th class="px-3 py-3.5">매수일 → 매도일 (기간)</th>
+          <th class="px-3 py-3.5">진입 태그</th>
+          <th class="px-3 py-3.5">매도 사유</th>
+          <th class="px-3 py-3.5 text-right">매수가 / 매도가</th>
+          <th class="px-3 py-3.5 text-right">실현손익 / 수익률</th>
+          <th class="px-4 py-3.5 text-center">삭제</th>
+        </tr>`;
+
+        if (!list.length) { tbody.innerHTML = ""; empty.classList.remove("hidden"); return; }
+        empty.classList.add("hidden");
+        tbody.innerHTML = list.map(c => `
+          <tr class="hover:bg-slate-800/60">
+            <td class="px-4 py-3.5"><div class="font-bold text-white">${c.name}</div><div class="font-mono text-[10px] text-slate-500">${c.ticker}</div></td>
+            <td class="num px-3 py-3.5 font-mono text-[11px] text-slate-300">${c.buyDate} → ${c.sellDate} <span class="text-slate-500">(${c.days}일)</span></td>
+            <td class="px-3 py-3.5">
+              <span class="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-cyan-300">${c.condTag || '-'}</span>
+              <span class="ml-1 rounded-full px-1.5 py-0.5 text-[10px] font-bold ${aiBadgeCls(c.aiTag || '미분석')}">${c.aiTag || '-'}</span>
+            </td>
+            <td class="px-3 py-3.5"><span class="rounded bg-slate-800 px-2 py-0.5 text-[10px] text-slate-200">${c.sellReason || '기타'}</span></td>
+            <td class="num px-3 py-3.5 text-right font-mono text-[11px]">
+              <div class="text-slate-400">${fmtWon(c.buyPrice)} × ${c.qty}주</div>
+              <div class="font-bold text-white">→ ${fmtWon(c.sellPrice)}</div>
+            </td>
+            <td class="num px-3 py-3.5 text-right font-mono">
+              <div class="font-bold ${colorCls(c.pnl)}">${fmtSignedWon(c.pnl)}</div>
+              <div class="text-[11px] font-bold ${colorCls(c.pct)}">${fmtPct(c.pct)}</div>
+            </td>
+            <td class="px-4 py-3.5 text-center">
+              <button onclick="deleteClosedTrade('${c.id}')" class="rounded-lg border border-slate-700 px-2 py-1 text-[11px] text-slate-400 hover:text-red-400">삭제</button>
+            </td>
+          </tr>
+        `).join("");
+      }
+    }
+
+    function openHistAddModal() {
+      document.getElementById("histAddForm").reset();
+      document.getElementById("histBuyDate").value = TODAY_STR;
+      document.getElementById("histSellDate").value = TODAY_STR;
+      openModal("histAddModal");
+    }
+
+    document.getElementById("histAddForm").addEventListener("submit", (e) => {
+      e.preventDefault();
+      closedTrades.unshift({
+        id: "c-" + Date.now(),
+        name: document.getElementById("histName").value.trim(),
+        ticker: document.getElementById("histTicker").value.trim(),
+        buyDate: document.getElementById("histBuyDate").value,
+        sellDate: document.getElementById("histSellDate").value,
+        buyPrice: Number(document.getElementById("histBuyPrice").value),
+        sellPrice: Number(document.getElementById("histSellPrice").value),
+        qty: Number(document.getElementById("histQty").value),
+        condTag: document.getElementById("histCondTag").value,
+        aiTag: document.getElementById("histAiTag").value,
+        sellReason: document.getElementById("histReason").value,
+        memo: ""
+      });
+      saveState();
+      closeModal("histAddModal");
+      renderHistorical();
+      showToast("과거 매매 내역이 추가되었습니다.");
+    });
+
+    function deleteClosedTrade(id) {
+      closedTrades = closedTrades.filter(c => c.id !== id);
+      saveState();
+      renderHistorical();
+      showToast("과거 매매 기록이 삭제되었습니다.");
+    }
+
+    function openModal(id) {
+      const m = document.getElementById(id);
+      m.classList.remove("hidden");
+      m.classList.add("flex");
+    }
+    function closeModal(id) {
+      const m = document.getElementById(id);
+      m.classList.add("hidden");
+      m.classList.remove("flex");
+    }
+
+    // =========================================================
+    // 10. 이벤트 바인딩 & 초기화
+    // =========================================================
+    ["sliderValue", "sliderBb", "sliderRsi", "chkGolden", "searchInput"].forEach(id => {
+      document.getElementById(id).addEventListener("input", renderScreener);
+    });
+
+    document.querySelectorAll(".market-btn").forEach(btn => {
+      btn.addEventListener("click", () => {
+        marketFilter = btn.dataset.market;
+        document.querySelectorAll(".market-btn").forEach(b => {
+          b.className = "market-btn rounded-lg py-1.5 text-xs font-medium text-slate-400 hover:text-white";
+        });
+        btn.className = "market-btn rounded-lg bg-indigo-600 py-1.5 text-xs font-bold text-white";
+        renderScreener();
+      });
+    });
+
+    document.querySelectorAll(".cond-tab").forEach(btn => {
+      btn.addEventListener("click", () => {
+        condFilter = btn.dataset.cond;
+        document.querySelectorAll(".cond-tab").forEach(b => {
+          b.classList.remove("border-indigo-500", "bg-slate-800/70", "font-bold", "text-white");
+          b.classList.add("border-transparent", "font-medium", "text-slate-400");
+        });
+        btn.classList.add("border-indigo-500", "bg-slate-800/70", "font-bold", "text-white");
+        btn.classList.remove("border-transparent", "font-medium", "text-slate-400");
+        renderScreener();
+      });
+    });
+
+    window.addEventListener("DOMContentLoaded", () => {
+      loadState();
+      renderAll();
+      fetchLatestScreenerJson(false);
+    });
+  </script>
+</body>
+</html>
