@@ -1,8 +1,12 @@
 import datetime
+import html
 import json
 import os
+import random
 import re
-import html
+import time
+import urllib.parse
+import xml.etree.ElementTree as ET
 import requests
 import pandas as pd
 import FinanceDataReader as fdr
@@ -10,11 +14,18 @@ from google import genai
 from google.genai import types
 
 # ---------------------------------------------------------
-# 0. Gemini AI API 키 및 모델 설정 (GitHub Secrets / 환경변수 로드)
+# 0. Gemini AI API 키 및 모델(자동 폴백) 설정
 # ---------------------------------------------------------
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
-# 뉴스·재무 맥락 해석력을 더 높이고 싶다면 상위 모델(예: gemini-2.5-flash 등)로 변경 가능
 AI_MODEL = os.environ.get("AI_MODEL", "gemini-3.5-flash-lite")
+# 503(과부하) 지속 시 자동으로 시도할 예비 모델 목록
+FALLBACK_MODELS = [
+    AI_MODEL,
+    "gemini-3.6-flash",
+    "gemini-3.1-flash-lite",
+]
+# 중복 제거하면서 순서 유지
+MODEL_CANDIDATES = list(dict.fromkeys(FALLBACK_MODELS))
 
 # ---------------------------------------------------------
 # 1. 공통 및 2-트랙 필터 설정값
@@ -39,17 +50,27 @@ EXCLUDE_NAME_PATTERNS = [
 ]
 EXCLUDE_REGEX = re.compile("|".join(EXCLUDE_NAME_PATTERNS), re.IGNORECASE)
 
-HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+BASE_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
+}
+
+
+def naver_headers(referer: str = "https://m.stock.naver.com/") -> dict:
+    return {
+        **BASE_HEADERS,
+        "Referer": referer,
+        "Accept": "application/json, text/plain, */*",
+    }
 
 
 # ---------------------------------------------------------
-# 2. 데이터 수집 함수 (KRX 미사용 / 네이버 금융 + FDR)
+# 2. 데이터 수집 함수 (KRX 미사용 / 네이버 금융 + 다중 폴백)
 # ---------------------------------------------------------
 def is_excluded_stock(ticker: str, name: str) -> bool:
     """티커(우선주) 및 종목명 기준 제외 대상 여부 확인"""
     if not ticker or not name or not isinstance(name, str):
         return True
-    # 국내 보통주는 6자리 티커 끝자리가 '0' (우선주는 5, 7, 9, K, L, M 등)
     if not str(ticker).endswith("0"):
         return True
     return bool(EXCLUDE_REGEX.search(name))
@@ -59,20 +80,29 @@ def fetch_market_context() -> dict:
     """당일 코스피·코스닥 지수 흐름(시장 온도계)을 수집합니다."""
     context = {}
     for idx_code in ["KOSPI", "KOSDAQ"]:
-        url = f"https://m.stock.naver.com/api/index/{idx_code}/basic"
-        try:
-            resp = requests.get(url, headers=HEADERS, timeout=10)
-            if resp.status_code == 200:
+        # 1차: polling realtime API -> 2차: m.stock basic API
+        urls = [
+            f"https://polling.finance.naver.com/api/realtime/domestic/index/{idx_code}",
+            f"https://m.stock.naver.com/api/index/{idx_code}/basic",
+        ]
+        fetched = {"close": "N/A", "change_pct": "N/A", "compare": "N/A"}
+        for url in urls:
+            try:
+                resp = requests.get(url, headers=naver_headers(), timeout=10)
+                if resp.status_code != 200:
+                    continue
                 data = resp.json()
-                context[idx_code] = {
-                    "close": str(data.get("closePrice", "N/A")),
-                    "change_pct": str(data.get("fluctuationsRatio", "0")),
-                    "compare": str(data.get("compareToPreviousClosePrice", "0")),
-                }
-            else:
-                context[idx_code] = {"close": "N/A", "change_pct": "N/A", "compare": "N/A"}
-        except Exception:
-            context[idx_code] = {"close": "N/A", "change_pct": "N/A", "compare": "N/A"}
+                item = data["datas"][0] if isinstance(data, dict) and data.get("datas") else data
+                if item and item.get("closePrice"):
+                    fetched = {
+                        "close": str(item.get("closePrice", "N/A")),
+                        "change_pct": str(item.get("fluctuationsRatio", "0")),
+                        "compare": str(item.get("compareToPreviousClosePrice", "0")),
+                    }
+                    break
+            except Exception:
+                continue
+        context[idx_code] = fetched
     return context
 
 
@@ -85,7 +115,7 @@ def fetch_naver_listing(market: str) -> pd.DataFrame:
     while True:
         url = f"https://m.stock.naver.com/api/stocks/marketValue/{market}?page={page}&pageSize={page_size}"
         try:
-            resp = requests.get(url, headers=HEADERS, timeout=10)
+            resp = requests.get(url, headers=naver_headers(), timeout=10)
             if resp.status_code != 200:
                 break
             data = resp.json()
@@ -143,9 +173,13 @@ def fetch_investor_supply(ticker: str, days: int = 20) -> tuple[str, dict]:
     }
 
     try:
-        resp = requests.get(url, headers=HEADERS, timeout=10)
+        resp = requests.get(
+            url,
+            headers=naver_headers(f"https://m.stock.naver.com/domestic/stock/{ticker}/total"),
+            timeout=10,
+        )
         if resp.status_code != 200:
-            return "수급 데이터 조회 실패", empty_detail
+            return f"수급 데이터 조회 실패 (HTTP {resp.status_code})", empty_detail
         data = resp.json()
         if not isinstance(data, list) or not data:
             return "수급 데이터 없음", empty_detail
@@ -193,43 +227,108 @@ def fetch_investor_supply(ticker: str, days: int = 20) -> tuple[str, dict]:
         return f"수급 조회 오류: {e}", empty_detail
 
 
-def fetch_stock_news(ticker: str, limit: int = 7) -> list[dict]:
-    """네이버 금융에서 종목 최신 뉴스 헤드라인을 수집합니다."""
-    url = f"https://m.stock.naver.com/api/news/stock/{ticker}?pageSize={limit}&page=1"
+def fetch_stock_news(ticker: str, stock_name: str = "", limit: int = 7) -> list[dict]:
+    """
+    종목 최신 뉴스 헤드라인을 3단계 폴백으로 안정적으로 수집합니다:
+    1차: 네이버 모바일 API -> 2차: 네이버 PC 종목뉴스 iframe -> 3차: Google News RSS
+    """
     news_list = []
-    try:
-        resp = requests.get(url, headers=HEADERS, timeout=10)
-        if resp.status_code != 200:
-            return news_list
-        data = resp.json()
-        if not isinstance(data, list):
-            return news_list
 
-        for cluster in data:
-            items = cluster.get("items", [cluster]) if isinstance(cluster, dict) else []
-            for item in items:
-                title = item.get("title") or item.get("tit") or ""
-                dt = item.get("datetime") or item.get("dt") or ""
-                if title:
-                    clean_title = html.unescape(re.sub(r"<[^>]+>", "", str(title))).strip()
-                    dt_str = str(dt)
-                    if len(dt_str) >= 8 and dt_str[:8].isdigit():
-                        dt_fmt = f"{dt_str[:4]}-{dt_str[4:6]}-{dt_str[6:8]}"
-                    else:
-                        dt_fmt = dt_str
-                    news_list.append({"date": dt_fmt, "title": clean_title})
+    # [1차] 네이버 모바일 API
+    try:
+        url = f"https://m.stock.naver.com/api/news/stock/{ticker}?pageSize={limit}&page=1"
+        resp = requests.get(
+            url,
+            headers=naver_headers(f"https://m.stock.naver.com/domestic/stock/{ticker}/news"),
+            timeout=10,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            clusters = data if isinstance(data, list) else (data.get("items") or data.get("clusters") or [])
+            for cluster in clusters:
+                items = cluster.get("items", [cluster]) if isinstance(cluster, dict) else []
+                for item in items:
+                    title = item.get("title") or item.get("tit") or ""
+                    dt = item.get("datetime") or item.get("dt") or ""
+                    if title:
+                        clean_title = html.unescape(re.sub(r"<[^>]+>", "", str(title))).strip()
+                        dt_str = str(dt)
+                        dt_fmt = f"{dt_str[:4]}-{dt_str[4:6]}-{dt_str[6:8]}" if len(dt_str) >= 8 and dt_str[:8].isdigit() else dt_str
+                        news_list.append({"date": dt_fmt, "title": clean_title})
+                    if len(news_list) >= limit:
+                        break
                 if len(news_list) >= limit:
                     break
-            if len(news_list) >= limit:
-                break
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"  [뉴스 1차 실패] {ticker}: {e}")
+
+    if news_list:
+        return news_list
+
+    # [2차] 네이버 금융 PC 종목뉴스 iframe HTML 파싱 (가장 안정적)
+    try:
+        url = f"https://finance.naver.com/item/news_news.naver?code={ticker}&page=1&sm=title_entity_id.basic&clusterId="
+        resp = requests.get(
+            url,
+            headers={**BASE_HEADERS, "Referer": f"https://finance.naver.com/item/news.naver?code={ticker}"},
+            timeout=10,
+        )
+        if resp.status_code == 200:
+            resp.encoding = resp.apparent_encoding or "euc-kr"
+            text = resp.text
+            rows = re.findall(
+                r'<td class="title">.*?<a[^>]*>(.*?)</a>.*?<td class="date">\s*([^<\s]+)',
+                text,
+                flags=re.DOTALL,
+            )
+            seen = set()
+            for raw_title, raw_date in rows:
+                clean_title = html.unescape(re.sub(r"<[^>]+>", "", raw_title)).strip()
+                clean_date = raw_date.strip().replace(".", "-")
+                if clean_title and clean_title not in seen:
+                    seen.add(clean_title)
+                    news_list.append({"date": clean_date, "title": clean_title})
+                if len(news_list) >= limit:
+                    break
+    except Exception as e:
+        print(f"  [뉴스 2차 실패] {ticker}: {e}")
+
+    if news_list:
+        return news_list
+
+    # [3차] Google News RSS 폴백 (해외 IP/GitHub Actions 환경에서도 차단 없음)
+    if stock_name:
+        try:
+            q = urllib.parse.quote(f"{stock_name} 주가 OR 실적 OR 공시")
+            rss_url = f"https://news.google.com/rss/search?q={q}&hl=ko&gl=KR&ceid=KR:ko"
+            resp = requests.get(rss_url, headers=BASE_HEADERS, timeout=10)
+            if resp.status_code == 200:
+                root = ET.fromstring(resp.content)
+                for item in root.findall(".//item")[:limit]:
+                    title_el = item.find("title")
+                    pub_el = item.find("pubDate")
+                    title = html.unescape(title_el.text.strip()) if title_el is not None and title_el.text else ""
+                    pub_str = ""
+                    if pub_el is not None and pub_el.text:
+                        try:
+                            dt = datetime.datetime.strptime(pub_el.text[:16], "%a, %d %b %Y")
+                            pub_str = dt.strftime("%Y-%m-%d")
+                        except Exception:
+                            pub_str = pub_el.text[:16]
+                    if title:
+                        news_list.append({"date": pub_str, "title": title})
+        except Exception as e:
+            print(f"  [뉴스 3차 실패] {ticker}: {e}")
+
     return news_list
 
 
 def fetch_stock_fundamentals(ticker: str) -> dict:
-    """네이버 금융 integration API에서 시가총액, PER, PBR, 최근 영업이익 등 재무 요약을 수집합니다."""
-    url = f"https://m.stock.naver.com/api/stock/{ticker}/integration"
+    """
+    시가총액, PER, PBR, 최근 연간/분기 영업이익을 수집합니다.
+    1차: m.stock.naver.com/api/stock/{ticker}/integration + /finance/annual (별도 엔드포인트)
+    2차: finance.naver.com/item/main.naver HTML 폴백
+    """
     result = {
         "market_cap": "N/A",
         "per": "N/A",
@@ -237,46 +336,83 @@ def fetch_stock_fundamentals(ticker: str) -> dict:
         "operating_income": "N/A",
         "summary": "재무 정보 조회 불가",
     }
+    referer = f"https://m.stock.naver.com/domestic/stock/{ticker}/total"
+
+    # [1차-A] integration API에서 시가총액, PER, PBR 추출
     try:
-        resp = requests.get(url, headers=HEADERS, timeout=10)
-        if resp.status_code != 200:
-            return result
-        data = resp.json()
+        url = f"https://m.stock.naver.com/api/stock/{ticker}/integration"
+        resp = requests.get(url, headers=naver_headers(referer), timeout=10)
+        if resp.status_code == 200:
+            data = resp.json()
+            for info in data.get("totalInfos", []):
+                code = str(info.get("code", "")).lower()
+                key = str(info.get("key", ""))
+                val = str(info.get("value", "N/A")).strip()
+                if code == "marketvalue" or "시가총액" in key:
+                    result["market_cap"] = val
+                elif code == "per" or key == "PER":
+                    result["per"] = val
+                elif code == "pbr" or key == "PBR":
+                    result["pbr"] = val
+    except Exception as e:
+        print(f"  [재무 integration 실패] {ticker}: {e}")
 
-        # totalInfos에서 시가총액, PER, PBR 추출
-        for info in data.get("totalInfos", []):
-            code = str(info.get("code", "")).lower()
-            key = str(info.get("key", ""))
-            val = str(info.get("value", "N/A")).strip()
-            if code == "marketvalue" or "시가총액" in key:
-                result["market_cap"] = val
-            elif code == "per" or key == "PER":
-                result["per"] = val
-            elif code == "pbr" or key == "PBR":
-                result["pbr"] = val
+    # [1차-B] 연간/분기 실적 전용 엔드포인트에서 영업이익 추출
+    for period_type in ("annual", "quarter"):
+        if result["operating_income"] != "N/A":
+            break
+        try:
+            f_url = f"https://m.stock.naver.com/api/stock/{ticker}/finance/{period_type}"
+            resp = requests.get(f_url, headers=naver_headers(referer), timeout=10)
+            if resp.status_code != 200:
+                continue
+            f_data = resp.json()
+            finance_info = f_data.get("financeInfo") or {}
+            title_map = {
+                str(t.get("key", "")): str(t.get("title", t.get("key", "")))
+                for t in (finance_info.get("trTitleList") or [])
+            }
+            for row in (finance_info.get("rowList") or []):
+                title = str(row.get("title", ""))
+                if "영업이익" in title and "률" not in title:
+                    cols = row.get("columns") or {}
+                    valid_vals = []
+                    for period_key, col_obj in cols.items():
+                        v = col_obj.get("value") if isinstance(col_obj, dict) else col_obj
+                        if v not in (None, "", "-"):
+                            label = title_map.get(str(period_key), str(period_key))
+                            valid_vals.append(f"{label}:{v}억")
+                    if valid_vals:
+                        result["operating_income"] = ", ".join(valid_vals[-3:])
+                    break
+        except Exception as e:
+            print(f"  [재무 {period_type} 실패] {ticker}: {e}")
 
-        # 최근 연간/분기 영업이익 추출 시도
-        finance = data.get("financeInfo") or {}
-        rows = finance.get("rowList") or []
-        for row in rows:
-            title = str(row.get("title", ""))
-            if "영업이익" in title and "률" not in title:
-                cols = row.get("columns") or {}
-                valid_vals = []
-                for period_key, col_obj in cols.items():
-                    v = col_obj.get("value") if isinstance(col_obj, dict) else col_obj
-                    if v not in (None, "", "-"):
-                        valid_vals.append(f"{period_key}:{v}억")
-                if valid_vals:
-                    result["operating_income"] = ", ".join(valid_vals[-3:])
-                break
+    # [2차 폴백] 위에서 시총/PER/PBR을 못 가져온 경우 PC 네이버 금융 HTML에서 추출
+    if result["market_cap"] == "N/A" and result["per"] == "N/A":
+        try:
+            pc_url = f"https://finance.naver.com/item/main.naver?code={ticker}"
+            resp = requests.get(pc_url, headers=BASE_HEADERS, timeout=10)
+            if resp.status_code == 200:
+                resp.encoding = resp.apparent_encoding or "euc-kr"
+                text = resp.text
+                m_cap = re.search(r'<em id="_market_sum"[^>]*>(.*?)</em>', text, re.DOTALL)
+                m_per = re.search(r'<em id="_per"[^>]*>(.*?)</em>', text, re.DOTALL)
+                m_pbr = re.search(r'<em id="_pbr"[^>]*>(.*?)</em>', text, re.DOTALL)
+                if m_cap:
+                    cap_txt = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", m_cap.group(1))).strip()
+                    result["market_cap"] = f"{cap_txt}억" if "조" not in cap_txt and "억" not in cap_txt else cap_txt
+                if m_per:
+                    result["per"] = f"{m_per.group(1).strip()}배"
+                if m_pbr:
+                    result["pbr"] = f"{m_pbr.group(1).strip()}배"
+        except Exception as e:
+            print(f"  [재무 PC 폴백 실패] {ticker}: {e}")
 
-        result["summary"] = (
-            f"시총 {result['market_cap']} | PER {result['per']} | PBR {result['pbr']} | "
-            f"영업이익({result['operating_income']})"
-        )
-    except Exception:
-        pass
+    result["summary"] = (
+        f"시총 {result['market_cap']} | PER {result['per']} | PBR {result['pbr']} | "
+        f"영업이익({result['operating_income']})"
+    )
     return result
 
 
@@ -290,29 +426,24 @@ def calc_indicators(df: pd.DataFrame) -> pd.DataFrame:
     low = df["Low"].astype(float)
     vol = df["Volume"].astype(float)
 
-    # 1. 볼린저밴드 (20, 2) - HTS 표준 ddof=0
     ma20 = close.rolling(20).mean()
     std20 = close.rolling(20).std(ddof=0)
     df["MA20"] = ma20
     df["BB_upper"] = ma20 + (std20 * 2)
     df["BB_lower"] = ma20 - (std20 * 2)
 
-    # 2. 중장기 이동평균선 (60일, 120일)
     df["MA60"] = close.rolling(60).mean()
     df["MA120"] = close.rolling(120).mean()
 
-    # 3. 거래량 20일 평균 대비 비율
     vol_ma20 = vol.rolling(20).mean().replace(0, float("nan"))
     df["VOL_RATIO_20"] = vol / vol_ma20
 
-    # 4. RSI (14) - Wilder 방식
     delta = close.diff()
     gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
     loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
     rs = gain / loss.replace(0, float("nan"))
     df["RSI"] = 100 - (100 / (1 + rs))
 
-    # 5. 스토캐스틱 슬로우 (12, 5, 5)
     low_n = low.rolling(12).min()
     high_n = high.rolling(12).max()
     denom = (high_n - low_n).replace(0, float("nan"))
@@ -339,13 +470,46 @@ def classify_ma_alignment(close_val: float, ma20: float, ma60: float, ma120: flo
 
 
 # ---------------------------------------------------------
-# 4. AI 분석 (5영업일 의무보유 · 중기 스윙 특화 + 2분류 JSON 출력)
+# 4. AI 분석 (503 자동 재시도 + 예비 모델 폴백 + 2분류 JSON 출력)
 # ---------------------------------------------------------
 STRATEGY_LABELS = {
     "short_swing": "⚡ 단기 스윙 (5~10일)",
     "mid_hold": "🛡️ 중기 보유 (1개월+)",
     "avoid": "⛔ 진입금지",
 }
+
+
+def call_gemini_with_retry(client, prompt: str, max_retries_per_model: int = 3) -> tuple[str, str]:
+    """
+    503 UNAVAILABLE / 429 일시적 과부하 시 지수 백오프 + 랜덤 지터로 재시도하고,
+    그래도 실패하면 다음 예비 모델로 자동 전환합니다.
+    """
+    last_error = None
+    for model_name in MODEL_CANDIDATES:
+        for attempt in range(1, max_retries_per_model + 1):
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                    ),
+                )
+                return (response.text or "").strip(), model_name
+            except Exception as e:
+                last_error = e
+                err_str = str(e)
+                if "404" in err_str or "NOT_FOUND" in err_str:
+                    print(f"  [AI] {model_name} 미지원(404) → 다음 모델로 전환")
+                    break
+                if any(k in err_str for k in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "500", "OVERLOADED")):
+                    wait_sec = (2 ** attempt) + random.uniform(0.5, 2.0)
+                    print(f"  [AI] {model_name} 일시 과부하({attempt}/{max_retries_per_model}) → {wait_sec:.1f}초 후 재시도")
+                    time.sleep(wait_sec)
+                    continue
+                print(f"  [AI] {model_name} 오류: {e}")
+                break
+    raise RuntimeError(f"모든 AI 모델 호출 실패: {last_error}")
 
 
 def analyze_with_ai(
@@ -421,6 +585,7 @@ def analyze_with_ai(
 
     fallback_struct = {
         "strategy_type": "avoid",
+        "strategy_label": STRATEGY_LABELS["avoid"],
         "grade": "관망",
         "score": 50,
         "downside_risk_5d": "보통",
@@ -428,21 +593,13 @@ def analyze_with_ai(
         "mid_term_trend": row_data.get("이평선배열", "분석 불가"),
         "fundamental_check": fundamentals.get("summary", "확인 필요"),
         "swing_target_period": "관망",
-        "risks": ["AI 응답 파싱 오류로 수동 확인 필요"],
+        "risks": ["AI 분석 일시 오류로 수동 확인 필요"],
         "reason": "AI 분석 결과를 정상적으로 불러오지 못했습니다.",
+        "model_used": "",
     }
 
     try:
-        response = client.models.generate_content(
-            model=AI_MODEL,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                temperature=0.2,
-            ),
-        )
-        raw_text = (response.text or "").strip()
-        # 혹시 코드블록이 감싸져 있을 경우 제거
+        raw_text, used_model = call_gemini_with_retry(client, prompt)
         raw_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.IGNORECASE).strip()
         parsed = json.loads(raw_text)
 
@@ -462,12 +619,12 @@ def analyze_with_ai(
             "swing_target_period": str(parsed.get("swing_target_period", "")),
             "risks": parsed.get("risks", []) if isinstance(parsed.get("risks"), list) else [str(parsed.get("risks", ""))],
             "reason": str(parsed.get("reason", "")),
+            "model_used": used_model,
         }
 
-        # 기존 대시보드/터미널 호환용 텍스트 요약 생성
         risks_str = " / ".join(structured["risks"])
         readable = (
-            f"1. 전략 분류: {structured['strategy_label']} | 판단 등급: {structured['grade']} ({structured['score']}점)\n"
+            f"1. 전략 분류: {structured['strategy_label']} | 판단 등급: {structured['grade']} ({structured['score']}점) [{used_model}]\n"
             f"2. 5일 하방리스크: {structured['downside_risk_5d']} | 악재감지: {'있음⚠️' if structured['bad_news_flag'] else '없음'} | 권장보유: {structured['swing_target_period']}\n"
             f"3. 핵심 근거: {structured['reason']}\n"
             f"4. 리스크(자기반박): {risks_str}"
@@ -475,7 +632,6 @@ def analyze_with_ai(
         return structured, readable
 
     except Exception as e:
-        fallback_struct["strategy_label"] = STRATEGY_LABELS["avoid"]
         fallback_struct["reason"] = f"AI 분석 오류: {e}"
         return fallback_struct, f"AI 분석 오류: {e}"
 
@@ -485,19 +641,16 @@ def analyze_with_ai(
 # ---------------------------------------------------------
 def save_results_with_history(base_dir: str, today_str: str, payload: dict):
     """최신 screener_results.json과 날짜별 history/YYYY-MM-DD.json, history/index.json을 저장합니다."""
-    # 1) 최신본 저장 (기존 호환성)
     latest_path = os.path.join(base_dir, "screener_results.json")
     with open(latest_path, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
 
-    # 2) history 폴더에 날짜별 저장
     history_dir = os.path.join(base_dir, "history")
     os.makedirs(history_dir, exist_ok=True)
     dated_path = os.path.join(history_dir, f"{today_str}.json")
     with open(dated_path, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
 
-    # 3) history/index.json 갱신 (날짜 내림차순)
     date_files = sorted(
         [
             fname[:-5]
@@ -581,7 +734,6 @@ def run_screener():
             is_bullish = close_val >= open_val
             candle_str = "양봉" if close_val > open_val else ("도지" if close_val == open_val else "음봉")
 
-            # 60일·120일선 이격도 및 60일선 기울기 (최근 5거래일 비교)
             ma60 = float(last["MA60"]) if not pd.isna(last["MA60"]) else None
             ma120 = float(last["MA120"]) if not pd.isna(last["MA120"]) else None
             ma60_prev5 = float(df["MA60"].iloc[-6]) if len(df) >= 66 and not pd.isna(df["MA60"].iloc[-6]) else None
@@ -597,7 +749,6 @@ def run_screener():
             ma_align = classify_ma_alignment(close_val, float(last["MA20"]), last["MA60"], last["MA120"])
             vol_ratio = round(float(last["VOL_RATIO_20"]), 2) if not pd.isna(last["VOL_RATIO_20"]) else 1.0
 
-            # 조건 1 & 조건 2 판별
             hit_c1 = (
                 (close_val <= last["BB_lower"] * C1_BB_TOLERANCE)
                 and (last["RSI"] <= C1_MAX_RSI)
@@ -647,15 +798,16 @@ def run_screener():
     client = genai.Client(api_key=GEMINI_API_KEY) if use_ai else None
 
     export_items = []
-    for ticker, r in matched_map.items():
+    for idx, (ticker, r) in enumerate(matched_map.items(), 1):
         supply_summary, supply_detail = fetch_investor_supply(ticker, days=20)
         fundamentals = fetch_stock_fundamentals(ticker)
-        news_list = fetch_stock_news(ticker, limit=7)
+        news_list = fetch_stock_news(ticker, stock_name=r["종목명"], limit=7)
 
         if use_ai and client:
             ai_struct, ai_text = analyze_with_ai(
                 client, r, supply_summary, fundamentals, news_list, market_context
             )
+            time.sleep(1.0)
         else:
             ai_struct = {
                 "strategy_type": "avoid",
@@ -669,10 +821,16 @@ def run_screener():
                 "swing_target_period": "수동 확인",
                 "risks": ["GEMINI_API_KEY 미설정"],
                 "reason": "API 키가 설정되지 않아 정량 데이터만 수집되었습니다.",
+                "model_used": "",
             }
             ai_text = "GEMINI_API_KEY 미설정"
 
-        print(f"▶ {r['종목명']}({ticker}) | {ai_struct['strategy_label']} | {ai_struct['grade']}({ai_struct['score']}점)")
+        print(
+            f"[{idx}/{len(matched_map)}] {r['종목명']}({ticker}) | "
+            f"재무: {fundamentals['market_cap']} / PER {fundamentals['per']} | "
+            f"뉴스: {len(news_list)}건 | "
+            f"AI: {ai_struct['strategy_label']} {ai_struct['grade']}({ai_struct['score']}점)"
+        )
 
         export_items.append({
             **r,
@@ -684,7 +842,6 @@ def run_screener():
             "AI분석": ai_text,
         })
 
-    # AI 점수 높은 순으로 정렬
     export_items.sort(key=lambda x: x.get("AI분석_구조화", {}).get("score", 0), reverse=True)
 
     output_payload = {
@@ -703,3 +860,4 @@ def run_screener():
 
 if __name__ == "__main__":
     run_screener()
+```[cite: 2]
