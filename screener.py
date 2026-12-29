@@ -1,4 +1,5 @@
 import datetime
+import email.utils
 import html
 import json
 import os
@@ -24,7 +25,6 @@ FALLBACK_MODELS = [
     "gemini-3.6-flash",
     "gemini-3.1-flash-lite",
 ]
-# 중복 제거하면서 순서 유지
 MODEL_CANDIDATES = list(dict.fromkeys(FALLBACK_MODELS))
 
 # ---------------------------------------------------------
@@ -36,7 +36,7 @@ LOOKBACK_DAYS = 210                 # 120일 이동평균선 계산을 위해 �
 # [조건 1] 볼린저밴드 하단 눌림목 + 떨어지는 칼날 방지
 C1_BB_TOLERANCE = 1.02              # 볼린저밴드 하단 +2% 이내
 C1_MAX_RSI = 45                     # RSI 45 이하
-C1_REQUIRE_BULLISH_CANDLE = True    # 당일 양봉 마감 (종가 >= 시가)
+C1_REQUIRE_BULLISH_CANDLE = False   # 당일 양봉 필수 조건 해제 (음봉·도지도 포함)
 MIN_DAILY_CHANGE_PCT = -5.0         # 당일 등락률 -5% 이상 (폭락주 제외)
 
 # [조건 2] RSI 과매도 + 스토캐스틱 골든크로스
@@ -64,6 +64,188 @@ def naver_headers(referer: str = "https://m.stock.naver.com/") -> dict:
     }
 
 
+def decode_naver_html(resp: requests.Response) -> str:
+    """네이버 PC 금융 HTML의 인코딩(EUC-KR/CP949 vs UTF-8)을 안전하게 판별해 디코딩합니다."""
+    content_type = (resp.headers.get("Content-Type") or "").lower()
+    raw = resp.content
+    head = raw[:1500].decode("ascii", errors="ignore").lower()
+    if "utf-8" in content_type or 'charset="utf-8"' in head or "charset=utf-8" in head:
+        return raw.decode("utf-8", errors="replace")
+    return raw.decode("cp949", errors="replace")
+
+
+def strip_html(text: str) -> str:
+    """HTML 태그·엔티티·연속 공백을 제거합니다."""
+    cleaned = html.unescape(re.sub(r"<[^>]+>", " ", str(text or "")))
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def format_market_cap_from_million(val) -> str:
+    """백만 원 단위 시가총액 숫자를 'X조 Y,ZZZ억' 또는 'Y,ZZZ억' 형식으로 변환합니다."""
+    try:
+        num = float(str(val).replace(",", "").strip())
+        if num <= 0:
+            return "N/A"
+        eok = int(round(num / 100.0))
+        if eok >= 10000:
+            jo = eok // 10000
+            rem = eok % 10000
+            return f"{jo}조 {rem:,}억" if rem > 0 else f"{jo}조"
+        return f"{eok:,}억"
+    except Exception:
+        return "N/A"
+
+
+def extract_operating_income_from_finance_info(finance_info: dict) -> tuple[str, str]:
+    """네이버 모바일 financeInfo JSON에서 (최근 영업이익 요약, 최근 ROE)를 추출합니다."""
+    op_income = "N/A"
+    roe_val = "N/A"
+    if not isinstance(finance_info, dict):
+        return op_income, roe_val
+
+    title_map = {}
+    for t in (finance_info.get("trTitleList") or []):
+        if not isinstance(t, dict):
+            continue
+        k = str(t.get("key", ""))
+        label = str(t.get("title", k)).strip().rstrip(".")
+        if str(t.get("isConsensus", "N")).upper() == "Y" and "(E)" not in label:
+            label = f"{label}(E)"
+        title_map[k] = label
+
+    for row in (finance_info.get("rowList") or []):
+        if not isinstance(row, dict):
+            continue
+        row_title = strip_html(row.get("title", ""))
+        cols = row.get("columns") or {}
+        if not isinstance(cols, dict):
+            continue
+
+        if "영업이익" in row_title and "률" not in row_title and "증가" not in row_title and op_income == "N/A":
+            valid_vals = []
+            for period_key, col_obj in sorted(cols.items(), key=lambda kv: str(kv[0])):
+                v = col_obj.get("value") if isinstance(col_obj, dict) else col_obj
+                v_str = strip_html(v)
+                if v_str not in ("", "-", "N/A", "None"):
+                    label = title_map.get(str(period_key), str(period_key))
+                    valid_vals.append(f"{label}:{v_str}억")
+            if valid_vals:
+                op_income = ", ".join(valid_vals[-3:])
+
+        elif row_title.upper() == "ROE" and roe_val == "N/A":
+            valid_roe = []
+            for period_key, col_obj in sorted(cols.items(), key=lambda kv: str(kv[0])):
+                v = col_obj.get("value") if isinstance(col_obj, dict) else col_obj
+                v_str = strip_html(v)
+                if v_str not in ("", "-", "N/A", "None"):
+                    label = title_map.get(str(period_key), str(period_key))
+                    valid_roe.append(f"{v_str}%({label})")
+            if valid_roe:
+                roe_val = valid_roe[-1]
+
+    return op_income, roe_val
+
+
+def parse_pc_cop_analysis(html_text: str) -> tuple[str, str]:
+    """네이버 금융 PC main.naver의 기업실적분석(cop_analysis) 표에서 영업이익과 ROE를 추출합니다."""
+    op_income = "N/A"
+    roe_val = "N/A"
+
+    sec_match = re.search(
+        r'<div class="section cop_analysis">(.*?)</table>',
+        html_text,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
+    if not sec_match:
+        return op_income, roe_val
+
+    table_html = sec_match.group(1)
+    thead_match = re.search(r"<thead[^>]*>(.*?)</thead>", table_html, flags=re.DOTALL | re.IGNORECASE)
+    tbody_match = re.search(r"<tbody[^>]*>(.*?)</tbody>", table_html, flags=re.DOTALL | re.IGNORECASE)
+    if not thead_match or not tbody_match:
+        return op_income, roe_val
+
+    tr_heads = re.findall(r"<tr[^>]*>(.*?)</tr>", thead_match.group(1), flags=re.DOTALL | re.IGNORECASE)
+    period_headers = []
+    if len(tr_heads) >= 2:
+        raw_ths = re.findall(r"<th[^>]*>(.*?)</th>", tr_heads[1], flags=re.DOTALL | re.IGNORECASE)
+        period_headers = [strip_html(th) for th in raw_ths]
+    if not period_headers:
+        period_headers = re.findall(r"\d{4}\.\d{2}(?:\(E\))?", strip_html(thead_match.group(1)))
+
+    annual_count = 4
+    if tr_heads:
+        m_colspan = re.search(r'colspan=["\']?(\d+)["\']?[^>]*>[^<]*연간', tr_heads[0], flags=re.IGNORECASE)
+        if m_colspan:
+            annual_count = int(m_colspan.group(1))
+
+    rows = re.findall(r"<tr[^>]*>(.*?)</tr>", tbody_match.group(1), flags=re.DOTALL | re.IGNORECASE)
+    for row_html in rows:
+        th_m = re.search(r"<th[^>]*>(.*?)</th>", row_html, flags=re.DOTALL | re.IGNORECASE)
+        if not th_m:
+            continue
+        row_title = strip_html(th_m.group(1))
+        tds = [strip_html(td) for td in re.findall(r"<td[^>]*>(.*?)</td>", row_html, flags=re.DOTALL | re.IGNORECASE)]
+        if not tds or not period_headers:
+            continue
+
+        pairs = list(zip(period_headers, tds))
+        annual_pairs = [(p, v) for p, v in pairs[:annual_count] if v not in ("", "-", "N/A")]
+        quarter_pairs = [(p, v) for p, v in pairs[annual_count:] if v not in ("", "-", "N/A")]
+        chosen = annual_pairs if annual_pairs else quarter_pairs
+
+        if row_title == "영업이익" and chosen and op_income == "N/A":
+            op_income = ", ".join([f"{p}:{v}억" for p, v in chosen[-3:]])
+        elif row_title.upper().startswith("ROE") and chosen and roe_val == "N/A":
+            p, v = chosen[-1]
+            roe_val = f"{v}%({p})"
+
+    return op_income, roe_val
+
+
+def parse_pc_news_html(html_text: str, limit: int = 7) -> list[dict]:
+    """네이버 금융 PC 종목뉴스(news_news.naver) HTML에서 뉴스 목록을 행 단위로 안전하게 파싱합니다."""
+    news_list = []
+    seen = set()
+    rows = re.findall(r"<tr[^>]*>(.*?)</tr>", html_text, flags=re.DOTALL | re.IGNORECASE)
+    for row_html in rows:
+        title_td = re.search(r'<td[^>]*class="[^"]*title[^"]*"[^>]*>(.*?)</td>', row_html, flags=re.DOTALL | re.IGNORECASE)
+        if not title_td:
+            continue
+        link_m = re.search(r'<a[^>]*href="([^"]*)"[^>]*>(.*?)</a>', title_td.group(1), flags=re.DOTALL | re.IGNORECASE)
+        if not link_m:
+            continue
+
+        raw_href, raw_title = link_m.group(1), link_m.group(2)
+        clean_title = strip_html(raw_title)
+        if not clean_title or clean_title in seen:
+            continue
+
+        date_td = re.search(r'<td[^>]*class="[^"]*date[^"]*"[^>]*>(.*?)</td>', row_html, flags=re.DOTALL | re.IGNORECASE)
+        clean_date = ""
+        if date_td:
+            dm = re.search(r"(\d{4})[.\-/](\d{2})[.\-/](\d{2})", strip_html(date_td.group(1)))
+            if dm:
+                clean_date = f"{dm.group(1)}-{dm.group(2)}-{dm.group(3)}"
+
+        info_td = re.search(r'<td[^>]*class="[^"]*info[^"]*"[^>]*>(.*?)</td>', row_html, flags=re.DOTALL | re.IGNORECASE)
+        source = strip_html(info_td.group(1)) if info_td else "네이버뉴스"
+
+        href = html.unescape(raw_href).strip()
+        full_url = f"https://finance.naver.com{href}" if href.startswith("/") else href
+
+        seen.add(clean_title)
+        news_list.append({
+            "date": clean_date,
+            "title": clean_title,
+            "source": source,
+            "url": full_url,
+        })
+        if len(news_list) >= limit:
+            break
+    return news_list
+
+
 # ---------------------------------------------------------
 # 2. 데이터 수집 함수 (KRX 미사용 / 네이버 금융 + 다중 폴백)
 # ---------------------------------------------------------
@@ -80,7 +262,6 @@ def fetch_market_context() -> dict:
     """당일 코스피·코스닥 지수 흐름(시장 온도계)을 수집합니다."""
     context = {}
     for idx_code in ["KOSPI", "KOSDAQ"]:
-        # 1차: polling realtime API -> 2차: m.stock basic API
         urls = [
             f"https://polling.finance.naver.com/api/realtime/domestic/index/{idx_code}",
             f"https://m.stock.naver.com/api/index/{idx_code}/basic",
@@ -229,8 +410,8 @@ def fetch_investor_supply(ticker: str, days: int = 20) -> tuple[str, dict]:
 
 def fetch_stock_news(ticker: str, stock_name: str = "", limit: int = 7) -> list[dict]:
     """
-    종목 최신 뉴스 헤드라인을 3단계 폴백으로 안정적으로 수집합니다:
-    1차: 네이버 모바일 API -> 2차: 네이버 PC 종목뉴스 iframe -> 3차: Google News RSS
+    종목 최신 뉴스 헤드라인을 3단계 폴백으로 수집하고 출처·오류 로그를 남깁니다:
+    1차: 네이버 모바일 API -> 2차: 네이버 PC 종목뉴스 HTML -> 3차: Google News RSS
     """
     news_list = []
 
@@ -242,122 +423,190 @@ def fetch_stock_news(ticker: str, stock_name: str = "", limit: int = 7) -> list[
             headers=naver_headers(f"https://m.stock.naver.com/domestic/stock/{ticker}/news"),
             timeout=10,
         )
-        if resp.status_code == 200:
+        if resp.status_code != 200:
+            print(f"  [뉴스 1차] {ticker} HTTP {resp.status_code}")
+        else:
             data = resp.json()
-            clusters = data if isinstance(data, list) else (data.get("items") or data.get("clusters") or [])
+            if isinstance(data, list):
+                clusters = data
+            elif isinstance(data, dict):
+                clusters = data.get("items") or data.get("clusters") or data.get("news") or data.get("result") or []
+            else:
+                clusters = []
+            seen = set()
             for cluster in clusters:
                 items = cluster.get("items", [cluster]) if isinstance(cluster, dict) else []
                 for item in items:
-                    title = item.get("title") or item.get("tit") or ""
-                    dt = item.get("datetime") or item.get("dt") or ""
-                    if title:
-                        clean_title = html.unescape(re.sub(r"<[^>]+>", "", str(title))).strip()
-                        dt_str = str(dt)
-                        dt_fmt = f"{dt_str[:4]}-{dt_str[4:6]}-{dt_str[6:8]}" if len(dt_str) >= 8 and dt_str[:8].isdigit() else dt_str
-                        news_list.append({"date": dt_fmt, "title": clean_title})
+                    if not isinstance(item, dict):
+                        continue
+                    title = item.get("titleFull") or item.get("title") or item.get("tit") or ""
+                    clean_title = strip_html(title)
+                    if not clean_title or clean_title in seen:
+                        continue
+
+                    dt_str = str(item.get("datetime") or item.get("dt") or item.get("date") or "")
+                    dm = re.search(r"(\d{4})[.\-/]?(\d{2})[.\-/]?(\d{2})", dt_str)
+                    dt_fmt = f"{dm.group(1)}-{dm.group(2)}-{dm.group(3)}" if dm else dt_str[:10]
+
+                    office_id = str(item.get("officeId", "")).strip()
+                    article_id = str(item.get("articleId", "")).strip()
+                    art_url = str(item.get("url") or item.get("link") or "").strip()
+                    if not art_url and office_id and article_id:
+                        art_url = f"https://n.news.naver.com/mnews/article/{office_id}/{article_id}"
+
+                    seen.add(clean_title)
+                    news_list.append({
+                        "date": dt_fmt,
+                        "title": clean_title,
+                        "source": str(item.get("officeName") or item.get("oidName") or "네이버뉴스"),
+                        "url": art_url,
+                    })
                     if len(news_list) >= limit:
                         break
                 if len(news_list) >= limit:
                     break
+            if not news_list:
+                print(f"  [뉴스 1차] {ticker} 응답 200이나 파싱 결과 0건")
     except Exception as e:
         print(f"  [뉴스 1차 실패] {ticker}: {e}")
 
     if news_list:
+        print(f"  [뉴스 완료] {ticker}: {len(news_list)}건 (모바일API)")
         return news_list
 
-    # [2차] 네이버 금융 PC 종목뉴스 iframe HTML 파싱 (가장 안정적)
-    try:
-        url = f"https://finance.naver.com/item/news_news.naver?code={ticker}&page=1&sm=title_entity_id.basic&clusterId="
-        resp = requests.get(
-            url,
-            headers={**BASE_HEADERS, "Referer": f"https://finance.naver.com/item/news.naver?code={ticker}"},
-            timeout=10,
-        )
-        if resp.status_code == 200:
-            resp.encoding = resp.apparent_encoding or "euc-kr"
-            text = resp.text
-            rows = re.findall(
-                r'<td class="title">.*?<a[^>]*>(.*?)</a>.*?<td class="date">\s*([^<\s]+)',
-                text,
-                flags=re.DOTALL,
-            )
-            seen = set()
-            for raw_title, raw_date in rows:
-                clean_title = html.unescape(re.sub(r"<[^>]+>", "", raw_title)).strip()
-                clean_date = raw_date.strip().replace(".", "-")
-                if clean_title and clean_title not in seen:
-                    seen.add(clean_title)
-                    news_list.append({"date": clean_date, "title": clean_title})
-                if len(news_list) >= limit:
-                    break
-    except Exception as e:
-        print(f"  [뉴스 2차 실패] {ticker}: {e}")
-
-    if news_list:
-        return news_list
-
-    # [3차] Google News RSS 폴백 (해외 IP/GitHub Actions 환경에서도 차단 없음)
-    if stock_name:
+    # [2차] 네이버 금융 PC 종목뉴스 iframe HTML 파싱 (CP949/UTF-8 안전 디코딩 + 행 단위 파싱)
+    pc_urls = [
+        f"https://finance.naver.com/item/news_news.naver?code={ticker}&page=1&sm=title_entity_id.basic&clusterId=",
+        f"https://finance.naver.com/item/news_news.naver?code={ticker}&page=1",
+    ]
+    for pc_url in pc_urls:
         try:
-            q = urllib.parse.quote(f"{stock_name} 주가 OR 실적 OR 공시")
+            resp = requests.get(
+                pc_url,
+                headers={**BASE_HEADERS, "Referer": f"https://finance.naver.com/item/news.naver?code={ticker}"},
+                timeout=10,
+            )
+            if resp.status_code != 200:
+                print(f"  [뉴스 2차] {ticker} HTTP {resp.status_code}")
+                continue
+            html_text = decode_naver_html(resp)
+            news_list = parse_pc_news_html(html_text, limit=limit)
+            if news_list:
+                print(f"  [뉴스 완료] {ticker}: {len(news_list)}건 (PC뉴스)")
+                return news_list
+        except Exception as e:
+            print(f"  [뉴스 2차 실패] {ticker}: {e}")
+
+    # [3차] Google News RSS 폴백 (좁은 검색어 → 넓은 검색어 순)
+    queries = []
+    if stock_name:
+        queries.append(f"{stock_name} 주가 OR 실적 OR 공시")
+        queries.append(stock_name)
+    else:
+        queries.append(ticker)
+
+    for raw_q in queries:
+        try:
+            q = urllib.parse.quote(raw_q)
             rss_url = f"https://news.google.com/rss/search?q={q}&hl=ko&gl=KR&ceid=KR:ko"
             resp = requests.get(rss_url, headers=BASE_HEADERS, timeout=10)
-            if resp.status_code == 200:
-                root = ET.fromstring(resp.content)
-                for item in root.findall(".//item")[:limit]:
-                    title_el = item.find("title")
-                    pub_el = item.find("pubDate")
-                    title = html.unescape(title_el.text.strip()) if title_el is not None and title_el.text else ""
-                    pub_str = ""
-                    if pub_el is not None and pub_el.text:
-                        try:
-                            dt = datetime.datetime.strptime(pub_el.text[:16], "%a, %d %b %Y")
-                            pub_str = dt.strftime("%Y-%m-%d")
-                        except Exception:
-                            pub_str = pub_el.text[:16]
-                    if title:
-                        news_list.append({"date": pub_str, "title": title})
+            if resp.status_code != 200:
+                print(f"  [뉴스 3차] {ticker} HTTP {resp.status_code} (q={raw_q})")
+                continue
+            root = ET.fromstring(resp.content)
+            for item in root.findall(".//item")[:limit]:
+                title_el = item.find("title")
+                pub_el = item.find("pubDate")
+                link_el = item.find("link")
+                source_el = item.find("source")
+                title = strip_html(title_el.text) if title_el is not None and title_el.text else ""
+                pub_str = ""
+                if pub_el is not None and pub_el.text:
+                    try:
+                        dt = email.utils.parsedate_to_datetime(pub_el.text.strip())
+                        pub_str = dt.strftime("%Y-%m-%d")
+                    except Exception:
+                        pub_str = pub_el.text.strip()[:16]
+                if title:
+                    news_list.append({
+                        "date": pub_str,
+                        "title": title,
+                        "source": strip_html(source_el.text) if source_el is not None and source_el.text else "Google News",
+                        "url": link_el.text.strip() if link_el is not None and link_el.text else "",
+                    })
+            if news_list:
+                print(f"  [뉴스 완료] {ticker}: {len(news_list)}건 (GoogleRSS)")
+                return news_list
         except Exception as e:
-            print(f"  [뉴스 3차 실패] {ticker}: {e}")
+            print(f"  [뉴스 3차 실패] {ticker} (q={raw_q}): {e}")
 
+    print(f"  [뉴스 실패] {ticker}: 모든 경로에서 0건")
     return news_list
 
 
 def fetch_stock_fundamentals(ticker: str) -> dict:
     """
-    시가총액, PER, PBR, 최근 연간/분기 영업이익을 수집합니다.
-    1차: m.stock.naver.com/api/stock/{ticker}/integration + /finance/annual (별도 엔드포인트)
-    2차: finance.naver.com/item/main.naver HTML 폴백
+    시가총액, PER, PBR, 최근 영업이익(및 ROE)을 4단계 폴백으로 수집합니다:
+    1) m.stock integration API  2) m.stock finance/annual|quarter API
+    3) api.finance.naver.com itemSummary JSON  4) PC finance.naver.com main.naver HTML(cop_analysis 포함)
     """
     result = {
         "market_cap": "N/A",
         "per": "N/A",
         "pbr": "N/A",
         "operating_income": "N/A",
+        "roe": "N/A",
         "summary": "재무 정보 조회 불가",
     }
+    sources_used = []
     referer = f"https://m.stock.naver.com/domestic/stock/{ticker}/total"
 
-    # [1차-A] integration API에서 시가총액, PER, PBR 추출
+    # [1차-A] integration API에서 시가총액, PER, PBR (+ 내장 financeInfo) 추출
     try:
         url = f"https://m.stock.naver.com/api/stock/{ticker}/integration"
         resp = requests.get(url, headers=naver_headers(referer), timeout=10)
-        if resp.status_code == 200:
+        if resp.status_code != 200:
+            print(f"  [재무 integration] {ticker} HTTP {resp.status_code}")
+        else:
             data = resp.json()
-            for info in data.get("totalInfos", []):
+            cns_per = "N/A"
+            matched_any = False
+            for info in (data.get("totalInfos") or []):
+                if not isinstance(info, dict):
+                    continue
                 code = str(info.get("code", "")).lower()
-                key = str(info.get("key", ""))
-                val = str(info.get("value", "N/A")).strip()
-                if code == "marketvalue" or "시가총액" in key:
+                key = strip_html(info.get("key", ""))
+                val = strip_html(info.get("value", ""))
+                if val in ("", "-", "N/A", "None"):
+                    continue
+                if code == "marketvalue" or key == "시가총액":
                     result["market_cap"] = val
+                    matched_any = True
                 elif code == "per" or key == "PER":
                     result["per"] = val
+                    matched_any = True
+                elif code == "cnsper" or "추정PER" in key:
+                    cns_per = f"{val}(추정)"
                 elif code == "pbr" or key == "PBR":
                     result["pbr"] = val
+                    matched_any = True
+                elif code == "roe" or key.upper() == "ROE":
+                    result["roe"] = val
+            if result["per"] == "N/A" and cns_per != "N/A":
+                result["per"] = cns_per
+            if isinstance(data.get("financeInfo"), dict):
+                op, roe = extract_operating_income_from_finance_info(data["financeInfo"])
+                if op != "N/A":
+                    result["operating_income"] = op
+                    matched_any = True
+                if result["roe"] == "N/A" and roe != "N/A":
+                    result["roe"] = roe
+            if matched_any:
+                sources_used.append("integration")
     except Exception as e:
         print(f"  [재무 integration 실패] {ticker}: {e}")
 
-    # [1차-B] 연간/분기 실적 전용 엔드포인트에서 영업이익 추출
+    # [1차-B] 연간/분기 실적 전용 엔드포인트에서 영업이익/ROE 추출
     for period_type in ("annual", "quarter"):
         if result["operating_income"] != "N/A":
             break
@@ -365,54 +614,107 @@ def fetch_stock_fundamentals(ticker: str) -> dict:
             f_url = f"https://m.stock.naver.com/api/stock/{ticker}/finance/{period_type}"
             resp = requests.get(f_url, headers=naver_headers(referer), timeout=10)
             if resp.status_code != 200:
+                print(f"  [재무 {period_type}] {ticker} HTTP {resp.status_code}")
                 continue
             f_data = resp.json()
-            finance_info = f_data.get("financeInfo") or {}
-            title_map = {
-                str(t.get("key", "")): str(t.get("title", t.get("key", "")))
-                for t in (finance_info.get("trTitleList") or [])
-            }
-            for row in (finance_info.get("rowList") or []):
-                title = str(row.get("title", ""))
-                if "영업이익" in title and "률" not in title:
-                    cols = row.get("columns") or {}
-                    valid_vals = []
-                    for period_key, col_obj in cols.items():
-                        v = col_obj.get("value") if isinstance(col_obj, dict) else col_obj
-                        if v not in (None, "", "-"):
-                            label = title_map.get(str(period_key), str(period_key))
-                            valid_vals.append(f"{label}:{v}억")
-                    if valid_vals:
-                        result["operating_income"] = ", ".join(valid_vals[-3:])
-                    break
+            op, roe = extract_operating_income_from_finance_info(f_data.get("financeInfo") or {})
+            if op != "N/A":
+                result["operating_income"] = op
+                sources_used.append(f"finance/{period_type}")
+            if result["roe"] == "N/A" and roe != "N/A":
+                result["roe"] = roe
         except Exception as e:
             print(f"  [재무 {period_type} 실패] {ticker}: {e}")
 
-    # [2차 폴백] 위에서 시총/PER/PBR을 못 가져온 경우 PC 네이버 금융 HTML에서 추출
-    if result["market_cap"] == "N/A" and result["per"] == "N/A":
+    # [2차 폴백] api.finance.naver.com itemSummary JSON (시총/PER/PBR 누락 시)
+    if any(result[k] == "N/A" for k in ("market_cap", "per", "pbr")):
+        try:
+            s_url = f"https://api.finance.naver.com/service/itemSummary.naver?itemcode={ticker}"
+            resp = requests.get(
+                s_url,
+                headers={**BASE_HEADERS, "Referer": f"https://finance.naver.com/item/main.naver?code={ticker}"},
+                timeout=10,
+            )
+            if resp.status_code != 200:
+                print(f"  [재무 itemSummary] {ticker} HTTP {resp.status_code}")
+            else:
+                s_data = resp.json()
+                matched_s = False
+                if result["market_cap"] == "N/A" and s_data.get("marketSum") is not None:
+                    cap_fmt = format_market_cap_from_million(s_data.get("marketSum"))
+                    if cap_fmt != "N/A":
+                        result["market_cap"] = cap_fmt
+                        matched_s = True
+                if result["per"] == "N/A" and s_data.get("per") not in (None, "", 0, "0"):
+                    result["per"] = f"{s_data['per']}배"
+                    matched_s = True
+                if result["pbr"] == "N/A" and s_data.get("pbr") not in (None, "", 0, "0"):
+                    result["pbr"] = f"{s_data['pbr']}배"
+                    matched_s = True
+                if matched_s:
+                    sources_used.append("itemSummary")
+        except Exception as e:
+            print(f"  [재무 itemSummary 실패] {ticker}: {e}")
+
+    # [3차 폴백] PC 네이버 금융 main.naver HTML (하나라도 N/A면 실행 — 영업이익/ROE 포함)
+    if any(result[k] == "N/A" for k in ("market_cap", "per", "pbr", "operating_income")):
         try:
             pc_url = f"https://finance.naver.com/item/main.naver?code={ticker}"
-            resp = requests.get(pc_url, headers=BASE_HEADERS, timeout=10)
-            if resp.status_code == 200:
-                resp.encoding = resp.apparent_encoding or "euc-kr"
-                text = resp.text
-                m_cap = re.search(r'<em id="_market_sum"[^>]*>(.*?)</em>', text, re.DOTALL)
-                m_per = re.search(r'<em id="_per"[^>]*>(.*?)</em>', text, re.DOTALL)
-                m_pbr = re.search(r'<em id="_pbr"[^>]*>(.*?)</em>', text, re.DOTALL)
-                if m_cap:
-                    cap_txt = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", m_cap.group(1))).strip()
-                    result["market_cap"] = f"{cap_txt}억" if "조" not in cap_txt and "억" not in cap_txt else cap_txt
-                if m_per:
-                    result["per"] = f"{m_per.group(1).strip()}배"
-                if m_pbr:
-                    result["pbr"] = f"{m_pbr.group(1).strip()}배"
+            resp = requests.get(
+                pc_url,
+                headers={**BASE_HEADERS, "Referer": "https://finance.naver.com/"},
+                timeout=10,
+            )
+            if resp.status_code != 200:
+                print(f"  [재무 PC] {ticker} HTTP {resp.status_code}")
+            else:
+                text = decode_naver_html(resp)
+                matched_pc = False
+                if result["market_cap"] == "N/A":
+                    m_cap = re.search(r'<em id="_market_sum"[^>]*>(.*?)</em>', text, re.DOTALL)
+                    if m_cap:
+                        cap_txt = strip_html(m_cap.group(1))
+                        if cap_txt and cap_txt != "-":
+                            result["market_cap"] = f"{cap_txt}억" if "조" not in cap_txt and "억" not in cap_txt else cap_txt
+                            matched_pc = True
+                if result["per"] == "N/A":
+                    m_per = re.search(r'<em id="_per"[^>]*>(.*?)</em>', text, re.DOTALL)
+                    if m_per:
+                        per_txt = strip_html(m_per.group(1))
+                        if per_txt and per_txt != "-":
+                            result["per"] = f"{per_txt}배" if "배" not in per_txt else per_txt
+                            matched_pc = True
+                if result["pbr"] == "N/A":
+                    m_pbr = re.search(r'<em id="_pbr"[^>]*>(.*?)</em>', text, re.DOTALL)
+                    if m_pbr:
+                        pbr_txt = strip_html(m_pbr.group(1))
+                        if pbr_txt and pbr_txt != "-":
+                            result["pbr"] = f"{pbr_txt}배" if "배" not in pbr_txt else pbr_txt
+                            matched_pc = True
+                if result["operating_income"] == "N/A" or result["roe"] == "N/A":
+                    op, roe = parse_pc_cop_analysis(text)
+                    if result["operating_income"] == "N/A" and op != "N/A":
+                        result["operating_income"] = op
+                        matched_pc = True
+                    if result["roe"] == "N/A" and roe != "N/A":
+                        result["roe"] = roe
+                if matched_pc:
+                    sources_used.append("pc_html")
         except Exception as e:
-            print(f"  [재무 PC 폴백 실패] {ticker}: {e}")
+            print(f"  [재무 PC 실패] {ticker}: {e}")
 
-    result["summary"] = (
-        f"시총 {result['market_cap']} | PER {result['per']} | PBR {result['pbr']} | "
-        f"영업이익({result['operating_income']})"
-    )
+    has_any = any(result[k] != "N/A" for k in ("market_cap", "per", "pbr", "operating_income"))
+    if has_any:
+        roe_part = f" | ROE {result['roe']}" if result["roe"] != "N/A" else ""
+        result["summary"] = (
+            f"시총 {result['market_cap']} | PER {result['per']} | PBR {result['pbr']}{roe_part} | "
+            f"영업이익({result['operating_income']})"
+        )
+        print(f"  [재무 완료] {ticker}: {result['summary']} ({', '.join(sources_used)})")
+    else:
+        result["summary"] = "재무 정보 조회 불가"
+        print(f"  [재무 실패] {ticker}: 모든 경로에서 조회 불가")
+
     return result
 
 
@@ -682,6 +984,7 @@ def run_screener():
     start_date = (now_kst - datetime.timedelta(days=LOOKBACK_DAYS)).strftime("%Y-%m-%d")
 
     print(f"=== 국내 주식 2-트랙 스윙 스크리너 시작 ({today_str} KST) ===")
+    print(f"조건1 양봉 필수: {C1_REQUIRE_BULLISH_CANDLE} | 최소 거래대금: {MIN_TRADING_VALUE // 100_000_000}억 원")
     market_context = fetch_market_context()
     print(
         f"시장 온도계 | KOSPI: {market_context['KOSPI']['close']} ({market_context['KOSPI']['change_pct']}%) "
@@ -798,10 +1101,18 @@ def run_screener():
     client = genai.Client(api_key=GEMINI_API_KEY) if use_ai else None
 
     export_items = []
+    fund_ok = 0
+    news_ok = 0
     for idx, (ticker, r) in enumerate(matched_map.items(), 1):
+        print(f"\n[{idx}/{len(matched_map)}] {r['종목명']}({ticker}) 상세 수집 중...")
         supply_summary, supply_detail = fetch_investor_supply(ticker, days=20)
         fundamentals = fetch_stock_fundamentals(ticker)
         news_list = fetch_stock_news(ticker, stock_name=r["종목명"], limit=7)
+
+        if fundamentals.get("summary") != "재무 정보 조회 불가":
+            fund_ok += 1
+        if news_list:
+            news_ok += 1
 
         if use_ai and client:
             ai_struct, ai_text = analyze_with_ai(
@@ -826,10 +1137,8 @@ def run_screener():
             ai_text = "GEMINI_API_KEY 미설정"
 
         print(
-            f"[{idx}/{len(matched_map)}] {r['종목명']}({ticker}) | "
-            f"재무: {fundamentals['market_cap']} / PER {fundamentals['per']} | "
-            f"뉴스: {len(news_list)}건 | "
-            f"AI: {ai_struct['strategy_label']} {ai_struct['grade']}({ai_struct['score']}점)"
+            f"  → AI: {ai_struct['strategy_label']} {ai_struct['grade']}({ai_struct['score']}점) "
+            f"| 모델: {ai_struct.get('model_used') or 'N/A'}"
         )
 
         export_items.append({
@@ -843,6 +1152,7 @@ def run_screener():
         })
 
     export_items.sort(key=lambda x: x.get("AI분석_구조화", {}).get("score", 0), reverse=True)
+    print(f"\n수집 요약 | 재무 확보: {fund_ok}/{len(export_items)}종목 | 뉴스 확보: {news_ok}/{len(export_items)}종목")
 
     output_payload = {
         "date": today_str,
